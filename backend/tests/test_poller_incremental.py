@@ -226,21 +226,30 @@ def test_interrupted_processing_is_finished_on_retry(live, monkeypatch):
     assert again == {"skipped": True, "reason": "unchanged"}
 
 
-def test_seen_events_leave_out_unfinished_groups(live, monkeypatch):
+def test_seen_events_mark_unfinished_groups_for_retry(live, monkeypatch):
     state = PipelineState(db_path=live / "state.db")
     state.add_groups(
         [
             {"group_id": g, "title": g, "markets": [{"id": f"{g}1"}]}
-            for g in ("done", "no_impl", "pending")
+            for g in ("done", "no_impl", "pending", "retiring", "gone")
         ]
     )
-    state.add_implications([{"group_id": "done"}, {"group_id": "pending"}], "m")
+    state.add_implications(
+        [{"group_id": g} for g in ("done", "pending", "retiring", "gone")], "m"
+    )
     state.set_metadata(incremental.pending_key("pending"), "1")
+    state.set_metadata(incremental.pending_key("retiring"), "[]")
+    state.set_active_groups(["done", "no_impl", "pending"])
     state.close()
     monkeypatch.setattr(
         market_poller, "load_state", lambda: PipelineState(db_path=live / "state.db")
     )
-    assert market_poller._load_seen_events() == {"done": {"done1"}}
+    assert market_poller._load_seen_events() == {
+        "done": {"done1"},
+        "no_impl": None,
+        "pending": None,
+        "retiring": None,  # inactive, but its retirement never finished
+    }
 
 
 def _empty_book(event):
@@ -272,6 +281,79 @@ def test_tracked_event_without_a_book_retires_its_portfolios(live, monkeypatch):
     back = _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
     assert back["case"] == "A"
     assert _pairs(live) == {("h1", "c1")}
+
+
+def test_interrupted_market_removal_still_drops_its_portfolios(live, monkeypatch):
+    _process(live, monkeypatch, _event("C", "Called", ["c1", "c2"]), Scripted())
+    _process(live, monkeypatch, _event("H", "Held", ["h1"]), Scripted())
+    assert _pairs(live) == {("h1", "c1"), ("h1", "c2")}
+
+    async def crash(*args, **kwargs):
+        raise RuntimeError("killed mid-merge")
+
+    real = incremental._expand_validate_merge
+    monkeypatch.setattr(incremental, "_expand_validate_merge", crash)
+    with pytest.raises(RuntimeError):
+        _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    monkeypatch.setattr(incremental, "_expand_validate_merge", real)
+
+    # The saved group already lacks c2; the marker still names it
+    retried = _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    assert retried["case"] == "A"
+    assert _pairs(live) == {("h1", "c1")}
+
+
+def test_interrupted_retirement_is_finished(live, monkeypatch):
+    _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    _process(live, monkeypatch, _event("H", "Held", ["h1"]), Scripted())
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("killed after the inactive flag")
+
+    real = incremental.merge_and_save_portfolios
+    monkeypatch.setattr(incremental, "merge_and_save_portfolios", crash)
+    emptied = _empty_book(_event("C", "Called", ["c1"]))
+    with pytest.raises(RuntimeError):
+        _process(live, monkeypatch, emptied, Scripted())
+    monkeypatch.setattr(incremental, "merge_and_save_portfolios", real)
+    assert _pairs(live) == {("h1", "c1")}  # group inactive, portfolio left
+
+    retired = _process(live, monkeypatch, emptied, Scripted())
+    assert retired["case"] == "retired"
+    assert _pairs(live) == set()
+    again = _process(live, monkeypatch, emptied, Scripted())
+    assert again == {"skipped": True, "reason": "insufficient_markets"}
+
+
+def test_failed_event_is_retried_even_if_its_markets_change_back(monkeypatch):
+    results = iter(
+        [{"case": "A", "validation_failed": 1}, {"case": "A", "portfolios": 0}]
+    )
+    calls = []
+
+    def fake_sync(event):
+        calls.append({m["id"] for m in event["markets"]})
+        return next(results)
+
+    async def fake_fetch(client, path, params=None):
+        return [events.pop(0)]
+
+    monkeypatch.setattr(market_poller, "process_new_event_sync", fake_sync)
+    monkeypatch.setattr(market_poller, "fetch_json_with_retry", fake_fetch)
+    service = market_poller.MarketPollingService()
+    service._seen_events = {"E": {"a"}}
+    events = [
+        _event("E", "T", ["a", "b"]),  # changed, validation fails
+        _event("E", "T", ["a"]),  # back to the last processed set
+        _event("E", "T", ["a"]),
+    ]
+    for _ in range(3):
+        asyncio.run(service._poll_once(None))
+    assert calls == [{"a", "b"}, {"a"}]  # retried, then remembered
+    assert service._seen_events == {"E": {"a"}}
+
+    emptied = _empty_book(_event("E", "T", ["a"]))
+    assert market_poller.find_candidate_events([emptied], {"E": None}) != []
 
 
 def test_insufficient_markets_is_remembered(monkeypatch):

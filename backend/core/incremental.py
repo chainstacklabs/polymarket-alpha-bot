@@ -23,6 +23,7 @@ Three cases handled:
     Retired: A tracked event that can no longer form a group (every market
     gone or without a book)
         - Mark its group inactive and drop the portfolios on its markets
+          (an interrupted retirement is finished on the next poll)
 
 An event whose markets didn't change is skipped, unless its last processing
 never finished: a pending marker is set before the group is saved and cleared
@@ -37,6 +38,7 @@ the server's loop.
 """
 
 import asyncio
+import json
 import os
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -80,8 +82,26 @@ def market_ids(group: dict | None) -> set[str]:
 
 
 def pending_key(group_id: str) -> str:
-    """Metadata key set while a group's incremental processing is unfinished."""
+    """Metadata key set while a group's incremental processing is unfinished.
+
+    Its value lists the markets that left the group and whose portfolios
+    still have to be dropped, so a retry after an interruption drops them too.
+    """
     return f"incremental_pending:{group_id}"
+
+
+def pending_dropped(state: PipelineState, group_id: str) -> set[str]:
+    """Market IDs an unfinished run still has to drop (old "1" markers: none)."""
+    try:
+        ids = json.loads(state.get_metadata(pending_key(group_id)) or "[]")
+    except json.JSONDecodeError:
+        return set()
+    return {str(i) for i in ids} if isinstance(ids, list) else set()
+
+
+def set_pending(state: PipelineState, group_id: str, dropped: set[str]) -> None:
+    """Mark a group's processing unfinished until its portfolios are exported."""
+    state.set_metadata(pending_key(group_id), json.dumps(sorted(dropped)))
 
 
 def process_new_event_sync(event: dict) -> dict:
@@ -140,7 +160,11 @@ async def process_new_event(
         stored = state.get_group(group_id)
         is_new_group = state.get_implication(group_id) is None
         is_active = any(g["group_id"] == group_id for g in state.get_active_groups())
-        dropped_market_ids = market_ids(stored) - market_ids(group_dict)
+        # Includes markets dropped by an earlier run that was interrupted
+        # after saving the group (the stored group already lacks them)
+        dropped_market_ids = (
+            market_ids(stored) | pending_dropped(state, group_id)
+        ) - market_ids(group_dict)
         if (
             not is_new_group
             and is_active
@@ -156,7 +180,7 @@ async def process_new_event(
 
         # Step 3: Add/update group and markets in state (marked active). The
         # marker keeps the shortcut above off until the export below is done.
-        state.set_metadata(pending_key(group_id), "1")
+        set_pending(state, group_id, dropped_market_ids)
         state.add_groups([group_dict])
         markets = extract_markets_from_groups([group_dict])
         state.add_markets(markets)
@@ -211,19 +235,25 @@ async def process_new_event(
 def _retire_group(group_id: str, state: PipelineState) -> dict:
     """An event that can't form a group: drop its active group's portfolios.
 
-    Never-tracked (or already inactive) events are just skipped.
+    Never-tracked (or already inactive) events are just skipped, except an
+    inactive group whose retirement was interrupted (its pending marker is
+    still set): its cleanup is finished.
     """
     active_groups = state.get_active_groups()
     stored = next((g for g in active_groups if g["group_id"] == group_id), None)
+    if stored is None and state.get_metadata(pending_key(group_id)) is not None:
+        stored = state.get_group(group_id)
     if stored is None:
         logger.warning(f"Event {group_id} has insufficient markets, skipping")
         return {"skipped": True, "reason": "insufficient_markets"}
 
     logger.info(f"Event {group_id} can no longer form a group, retiring it")
+    dropped = market_ids(stored) | pending_dropped(state, group_id)
+    set_pending(state, group_id, dropped)
     active_groups = [g for g in active_groups if g["group_id"] != group_id]
     state.set_active_groups([g["group_id"] for g in active_groups])
     portfolios, summary = merge_and_save_portfolios(
-        [], state, dropped_market_ids=market_ids(stored)
+        [], state, dropped_market_ids=dropped
     )
     export_live_data(state, active_groups, portfolios)
     state.delete_metadata(pending_key(group_id))
