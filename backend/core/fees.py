@@ -4,7 +4,7 @@ Fees are per-market: each market carries `feesEnabled` (bool) and, when enabled,
 a `feeSchedule` dict {exponent, rate, takerOnly, rebateRate}.
 
 Formula (Polymarket fee docs; verified on live markets 2026-04-15):
-    fee = notional * rate * price^exponent * (1 - price)^exponent
+    fee = shares * rate * price^exponent * (1 - price)^exponent
 
 All observed markets have exponent=1 and takerOnly=true. Code handles the
 general case; logs a warning on unusual values.
@@ -15,10 +15,14 @@ V1 vs V2 (issue #36):
     - V2 drops `fee_rate_bps` from the order struct entirely. Taker fees are
       computed server-side at match time via ``getClobMarketInfo()``. We never
       pass fees through `MarketOrderArgsV2` / `OrderArgsV2`.
-    - Either way, `compute_fee()` is **display-only** for our bot: pre-trade
-      cost projection and unrealized-P&L exit-fee estimates. Realized sale
-      proceeds are the order's taking_amount minus `taker_fee()`: the order
-      response reports the amount before fees.
+    - Either way the numbers here are estimates for display and ranking:
+      pre-trade cost projection, portfolio expected fees, unrealized-P&L exit
+      fees. Realized sale proceeds are the order's taking_amount minus
+      `taker_fee()`: the order response reports the amount before fees.
+
+Size is in shares, not dollars: buying or selling `shares` at `price` costs
+shares * rate * price^e * (1 - price)^e. Portfolio metrics price one share
+per leg (`taker_fee(1, ask, market)`).
 """
 
 from typing import Any
@@ -34,9 +38,11 @@ def is_fee_bearing(market: dict[str, Any]) -> bool:
 
 
 def compute_fee(notional: float, price: float, market: dict[str, Any]) -> float:
-    """Compute taker fee on a trade of `notional` USDC at `price` per share.
+    """Taker fee using `notional` as the size multiplier.
 
-    Returns 0.0 if the market is fee-exempt or feeSchedule is missing.
+    The live formula multiplies by the number of SHARES, so pass a share
+    count here (or use `taker_fee`). Returns 0.0 if the market is fee-exempt
+    or feeSchedule is missing (logged, since it means fees weren't fetched).
     """
     if not is_fee_bearing(market):
         return 0.0
@@ -57,7 +63,6 @@ def compute_fee(notional: float, price: float, market: dict[str, Any]) -> float:
     if price <= 0.0 or price >= 1.0:
         return 0.0
     return notional * rate * (price**exponent) * ((1.0 - price) ** exponent)
-
 
 
 def fee_rate_display(market: dict[str, Any]) -> str | None:

@@ -1,0 +1,203 @@
+"""Poller: new markets inside known events are detected and processed, work
+runs off the server's event loop, and failed extractions are retried."""
+
+import asyncio
+import json
+import re
+import threading
+
+import pytest
+
+from core import incremental, market_poller
+from core.state import PipelineState
+from core.steps import implications, validate
+
+
+@pytest.fixture
+def live(tmp_path, monkeypatch):
+    monkeypatch.setattr("core.state.SEED_DATA_PATH", tmp_path / "no_seed.json")
+    monkeypatch.setattr("core.state.GROUPS_PATH", tmp_path / "groups.json")
+    monkeypatch.setattr("core.state.PORTFOLIOS_PATH", tmp_path / "portfolios.json")
+    return tmp_path
+
+
+def _market(mid, bid=0.4, ask=0.42):
+    return {
+        "id": mid,
+        "question": f"{mid} by Dec 31?",
+        "slug": mid,
+        "active": True,
+        "closed": False,
+        "version": "v1",
+        "outcomePrices": '["0.41", "0.59"]',
+        "bestBid": bid,
+        "bestAsk": ask,
+        "liquidityNum": 5000,
+        "endDate": "2026-12-31T00:00:00Z",
+    }
+
+
+def _event(eid, title, mids):
+    # Held YES ask 0.32 + Called NO ask (1 - 0.40 bid) 0.60 = 0.92 < $1
+    bid, ask = (0.3, 0.32) if title == "Held" else (0.4, 0.42)
+    return {
+        "id": eid,
+        "title": title,
+        "slug": eid,
+        "active": True,
+        "closed": False,
+        "markets": [_market(m, bid, ask) for m in mids],
+    }
+
+
+# ── detection ────────────────────────────────────────────────────────────
+
+
+def test_detects_new_events_and_new_markets_in_known_events():
+    seen = {"E1": {"a"}, "E2": {"b"}}
+    events = [
+        _event("E1", "Known, unchanged", ["a"]),
+        _event("E2", "Known, new market", ["b", "c"]),
+        _event("E3", "New", ["d"]),
+        {**_event("E4", "Closed", ["e"]), "closed": True},
+    ]
+    found = market_poller.find_candidate_events(events, seen)
+    assert [(eid, sig) for eid, sig, _ in found] == [
+        ("E2", {"b", "c"}),
+        ("E3", {"d"}),
+    ]
+
+
+def test_processing_runs_in_a_worker_thread(monkeypatch):
+    threads = []
+
+    def fake_sync(event):
+        threads.append(threading.current_thread())
+        return {"case": "B", "validated_pairs": 0, "portfolios": 0}
+
+    monkeypatch.setattr(market_poller, "process_new_event_sync", fake_sync)
+    service = market_poller.MarketPollingService()
+    assert asyncio.run(service._process_event({"id": "E", "title": "T"})) is True
+    assert threads and threads[0] is not threading.main_thread()
+
+
+def test_unchanged_result_is_remembered_but_failures_are_not(monkeypatch):
+    results = iter(
+        [{"skipped": True, "reason": "unchanged"}, {"skipped": True, "reason": "x"}]
+    )
+    monkeypatch.setattr(market_poller, "process_new_event_sync", lambda e: next(results))
+    service = market_poller.MarketPollingService()
+    assert asyncio.run(service._process_event({"id": "E"})) is True
+    assert asyncio.run(service._process_event({"id": "E"})) is False
+
+
+def test_sync_entry_point_closes_its_own_llm_clients(monkeypatch):
+    closed_on = []
+
+    async def fake_process(event, state=None):
+        return {"ok": event["id"]}
+
+    async def fake_close():
+        closed_on.append(threading.current_thread())
+
+    monkeypatch.setattr(incremental, "process_new_event", fake_process)
+    monkeypatch.setattr(incremental, "close_all_llm_clients", fake_close)
+
+    async def server_loop():
+        return await asyncio.to_thread(incremental.process_new_event_sync, {"id": "E"})
+
+    assert asyncio.run(server_loop()) == {"ok": "E"}
+    assert closed_on and closed_on[0] is not threading.main_thread()
+
+
+# ── incremental processing ───────────────────────────────────────────────
+
+
+class Scripted:
+    model = "m"
+
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.validated = 0
+
+    async def complete(self, messages, temperature=0.1):
+        prompt = messages[0]["content"]
+        if prompt.startswith("Find ONLY logically necessary"):
+            if self.fail:
+                raise RuntimeError("provider down")
+            title = prompt.rsplit('TARGET: "', 1)[1].split('"', 1)[0]
+            if title == "Held":
+                return json.dumps(
+                    {"implied_by": [{"group_title": "Called"}], "implies": []}
+                )
+            return '{"implied_by": [], "implies": []}'
+        ids = re.findall(r"^### ([0-9a-f]{16})$", prompt, re.MULTILINE)
+        self.validated += len(ids)
+        return json.dumps(
+            {
+                "validations": [
+                    {"pair_id": i, "is_valid": True, "viability_score": 0.95}
+                    for i in ids
+                ]
+            }
+        )
+
+
+def _process(live, monkeypatch, event, llm):
+    monkeypatch.setattr(implications, "get_llm_client", lambda model=None: llm)
+    monkeypatch.setattr(validate, "get_llm_client", lambda model=None: llm)
+    state = PipelineState(db_path=live / "state.db")
+    try:
+        return asyncio.run(incremental.process_new_event(event, state))
+    finally:
+        state.close()
+
+
+def _pairs(live):
+    data = json.loads((live / "portfolios.json").read_text())
+    return {(p["target_market_id"], p["cover_market_id"]) for p in data["portfolios"]}
+
+
+def test_new_event_then_new_market_then_unchanged(live, monkeypatch):
+    _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    first = _process(live, monkeypatch, _event("H", "Held", ["h1"]), Scripted())
+    assert first["case"] == "B"
+    assert _pairs(live) == {("h1", "c1")}
+
+    llm = Scripted()
+    changed = _process(live, monkeypatch, _event("C", "Called", ["c1", "c2"]), llm)
+    assert changed["case"] == "A"
+    assert llm.validated == 1  # only the new market's pair
+    assert _pairs(live) == {("h1", "c1"), ("h1", "c2")}
+
+    again = _process(live, monkeypatch, _event("C", "Called", ["c1", "c2"]), Scripted())
+    assert again == {"skipped": True, "reason": "unchanged"}
+
+
+def test_market_leaving_an_event_drops_its_portfolios(live, monkeypatch):
+    _process(live, monkeypatch, _event("C", "Called", ["c1", "c2"]), Scripted())
+    _process(live, monkeypatch, _event("H", "Held", ["h1"]), Scripted())
+    assert _pairs(live) == {("h1", "c1"), ("h1", "c2")}
+
+    _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    assert _pairs(live) == {("h1", "c1")}
+
+
+def test_failed_extraction_is_retried_on_the_next_poll(live, monkeypatch):
+    _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    failed = _process(live, monkeypatch, _event("H", "Held", ["h1"]), Scripted(True))
+    assert failed == {"skipped": True, "reason": "implications_failed"}
+
+    retried = _process(live, monkeypatch, _event("H", "Held", ["h1"]), Scripted())
+    assert retried["case"] == "B"
+    assert _pairs(live) == {("h1", "c1")}
+
+
+def test_export_lists_only_active_groups(live, monkeypatch):
+    state = PipelineState(db_path=live / "state.db")
+    state.add_groups([{"group_id": "OLD", "title": "Old", "markets": []}])
+    state.set_active_groups([])
+    state.close()
+    _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    groups = json.loads((live / "groups.json").read_text())["groups"]
+    assert [g["group_id"] for g in groups] == ["C"]

@@ -8,12 +8,19 @@ import json
 import re
 
 
+# A markdown code fence: ``` optionally followed by a language tag (json,
+# JSON, javascript, ...), the body, then the closing ``` (missing when the
+# reply was cut off).
+_FENCE = re.compile(r"```[ \t]*[A-Za-z]*[ \t]*\r?\n?(.*?)(?:```|\Z)", re.DOTALL)
+
+
 def extract_json_from_response(text: str) -> dict | None:
     """
-    Extract and parse JSON from LLM response.
+    Extract and parse a JSON object from an LLM response.
 
     Handles common patterns:
-    - JSON wrapped in markdown code blocks (```json ... ```)
+    - JSON wrapped in a markdown code fence, with or without a language tag
+      (```json, ```JSON, plain ```), closed or not
     - Raw JSON objects
     - JSON embedded in text
 
@@ -21,29 +28,33 @@ def extract_json_from_response(text: str) -> dict | None:
         text: Raw LLM response text
 
     Returns:
-        Parsed dict or None if parsing fails
+        Parsed dict, or None if no JSON object could be parsed
     """
     text = text.strip()
 
-    # Remove markdown code blocks
-    if "```json" in text:
-        text = text.split("```json")[1]
-    if "```" in text:
-        text = text.split("```")[0]
-    text = text.strip()
+    candidates = []
+    fence = _FENCE.search(text)
+    if fence:
+        candidates.append(fence.group(1).strip())
+    candidates.append(text)
 
-    # Try direct parse
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
-
-    # Try to find JSON object in text
-    match = re.search(r"\{[\s\S]*\}", text)
-    if match:
+    for candidate in candidates:
+        # Try direct parse
         try:
-            return json.loads(match.group())
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
         except json.JSONDecodeError:
             pass
+
+        # Try to find a JSON object in the text
+        match = re.search(r"\{[\s\S]*\}", candidate)
+        if match:
+            try:
+                parsed = json.loads(match.group())
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
 
     return None

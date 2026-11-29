@@ -5,13 +5,15 @@ Manages portfolio state and calculates price-induced changes.
 Used by the portfolio WebSocket to push updates to clients.
 """
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from loguru import logger
 
-from core.paths import LIVE_DIR, TIER_THRESHOLDS
+from core.paths import LIVE_DIR
+from core.portfolio_metrics import compute_metrics, portfolio_sort_key, valid_price
 
 # =============================================================================
 # CONFIGURATION
@@ -20,10 +22,62 @@ RELOAD_INTERVAL_SECONDS = 60  # Reload portfolios.json periodically
 
 
 # =============================================================================
-# DATA MODELS
+# REPRICING (shared with the REST endpoint)
 # =============================================================================
 
 
+def live_ask(market_data: dict | None, position: str) -> float | None:
+    """Live buy price for one leg, or None if unknown, stale or no ask."""
+    if not market_data or market_data.get("stale"):
+        return None
+    return valid_price(market_data.get("yes_ask" if position == "YES" else "no_ask"))
+
+
+def reprice_portfolio(portfolio: dict, market_prices: dict[str, dict]) -> dict | None:
+    """The portfolio re-priced at live asks, or None if nothing changed.
+
+    A leg without a fresh live ask keeps its last price (pipeline or earlier
+    live). Fees use the portfolio's fee stubs; the liquidity used for the tier
+    is the pipeline's figure.
+    """
+    target_live = live_ask(
+        market_prices.get(portfolio.get("target_market_id")),
+        portfolio.get("target_position", "YES"),
+    )
+    cover_live = live_ask(
+        market_prices.get(portfolio.get("cover_market_id")),
+        portfolio.get("cover_position", "YES"),
+    )
+    if target_live is None and cover_live is None:
+        return None
+
+    old_target = portfolio.get("target_price")
+    old_cover = portfolio.get("cover_price")
+    new_target = target_live if target_live is not None else old_target
+    new_cover = cover_live if cover_live is not None else old_cover
+
+    metrics = compute_metrics(
+        new_target,
+        new_cover,
+        portfolio.get("cover_probability"),
+        portfolio.get("_target_fee_market"),
+        portfolio.get("_cover_fee_market"),
+        portfolio.get("min_liquidity"),
+    )
+    if metrics is None:
+        return None
+    if (
+        metrics["target_price"] == old_target
+        and metrics["cover_price"] == old_cover
+        and "net_return" in portfolio
+    ):
+        return None  # same prices, nothing to push
+    return {**portfolio, **metrics}
+
+
+# =============================================================================
+# DATA MODELS
+# =============================================================================
 @dataclass
 class PortfolioDelta:
     """Changes to portfolios from a price update."""
@@ -61,6 +115,13 @@ class PortfolioService:
         self._last_load: datetime | None = None
         self._file_mtime: float | None = None  # Track file modification time
         self._loaded = False
+        # Content hash of the loaded file, and the one clients were last sent
+        # (a reload by get_summary/get_portfolios must still reach clients).
+        self._version: str | None = None
+        self._sent_version: str | None = None
+        # Latest live quotes per market, re-applied after a reload so fresh
+        # portfolios don't fall back to pipeline prices.
+        self._latest_prices: dict[str, dict] = {}
 
     def load_portfolios(self) -> None:
         """Load portfolios from portfolios.json and build index."""
@@ -71,6 +132,7 @@ class PortfolioService:
             self._portfolios = []
             self._market_to_portfolios = {}
             self._file_mtime = None
+            self._version = None
             self._loaded = True  # Mark as loaded (with empty data)
             self._last_load = datetime.now(timezone.utc)
             return
@@ -79,7 +141,8 @@ class PortfolioService:
             # Track file modification time
             self._file_mtime = portfolios_path.stat().st_mtime
 
-            data = json.loads(portfolios_path.read_text())
+            raw = portfolios_path.read_bytes()
+            data = json.loads(raw)
 
             if isinstance(data, dict) and "portfolios" in data:
                 portfolios = data["portfolios"]
@@ -89,7 +152,8 @@ class PortfolioService:
                 portfolios = []
 
             self._portfolios = portfolios
-            self._build_market_index()
+            self._version = hashlib.sha1(raw).hexdigest()
+            self._apply_latest_prices()
             self._last_load = datetime.now(timezone.utc)
             self._loaded = True
 
@@ -100,6 +164,22 @@ class PortfolioService:
 
         except (json.JSONDecodeError, OSError) as e:
             logger.error(f"Error loading portfolios: {e}")
+
+    def _apply_latest_prices(self) -> None:
+        """Re-price loaded portfolios at the latest live quotes, sort, index."""
+        if self._latest_prices:
+            for idx, portfolio in enumerate(self._portfolios):
+                updated = reprice_portfolio(portfolio, self._latest_prices)
+                if updated:
+                    self._portfolios[idx] = updated
+        self._portfolios.sort(key=portfolio_sort_key)
+        self._build_market_index()
+        # Keep quotes only for markets still in a portfolio
+        self._latest_prices = {
+            mid: q
+            for mid, q in self._latest_prices.items()
+            if mid in self._market_to_portfolios
+        }
 
     def _build_market_index(self) -> None:
         """Build mapping from market_id to portfolio indices."""
@@ -152,28 +232,28 @@ class PortfolioService:
         Update portfolio metrics with new prices and return changes.
 
         Args:
-            market_prices: {market_id: {yes: float, no: float, ...}}
+            market_prices: {market_id: {yes_ask, no_ask, stale, ...}}
 
         Returns:
-            PortfolioDelta with changed portfolios and tier changes
+            PortfolioDelta with changed portfolios and tier changes, or a full
+            reload when the portfolio file changed since clients last got it
         """
-        # Track current count to detect reloads
-        old_count = len(self._portfolios)
+        for market_id, data in market_prices.items():
+            self._latest_prices[market_id] = data
 
         # Reload from disk periodically to pick up pipeline changes
         if self.should_reload():
             self.load_portfolios()
 
-            # If portfolio count changed significantly, signal full reload
-            new_count = len(self._portfolios)
-            if old_count != new_count:
-                logger.info(
-                    f"Portfolio count changed: {old_count} -> {new_count}, triggering full reload"
-                )
-                return PortfolioDelta(
-                    full_reload=True,
-                    all_portfolios=self._portfolios.copy(),
-                )
+        # Any content change clients haven't seen yet -> full reload, even if
+        # the count is unchanged or another caller did the reload.
+        if self._loaded and self._version != self._sent_version:
+            self._sent_version = self._version
+            logger.info("Portfolios changed on disk, triggering full reload")
+            return PortfolioDelta(
+                full_reload=True,
+                all_portfolios=self._portfolios.copy(),
+            )
 
         if not self._portfolios:
             return PortfolioDelta()
@@ -198,11 +278,11 @@ class PortfolioService:
                 if tier_change:
                     delta.tier_changes.append(tier_change)
 
-        # Re-sort if there were tier changes
-        if delta.tier_changes:
-            self._portfolios.sort(key=lambda p: (p["tier"], -p["coverage"]))
-
+        # Re-sort (net return moves order within a tier too) and rebuild the
+        # index, which holds positions in the list
         if delta.changed:
+            self._portfolios.sort(key=portfolio_sort_key)
+            self._build_market_index()
             logger.debug(
                 f"Portfolio update: {len(delta.changed)} changed, "
                 f"{len(delta.tier_changes)} tier changes"
@@ -221,86 +301,18 @@ class PortfolioService:
         Returns:
             Tuple of (updated_portfolio, tier_change_info) or (None, None) if no change
         """
-        target_id = portfolio.get("target_market_id")
-        cover_id = portfolio.get("cover_market_id")
-        target_position = portfolio.get("target_position", "YES")
-        cover_position = portfolio.get("cover_position", "YES")
-
-        # Get current prices
-        old_target_price = portfolio.get("target_price", 0.5)
-        old_cover_price = portfolio.get("cover_price", 0.5)
-        cover_probability = portfolio.get("cover_probability", 0.9)
-        old_tier = portfolio.get("tier", 4)
-
-        # Get new prices
-        target_data = market_prices.get(target_id, {})
-        cover_data = market_prices.get(cover_id, {})
-
-        if target_position == "YES":
-            new_target_price = target_data.get("yes", old_target_price)
-        else:
-            new_target_price = target_data.get("no", old_target_price)
-
-        if cover_position == "YES":
-            new_cover_price = cover_data.get("yes", old_cover_price)
-        else:
-            new_cover_price = cover_data.get("no", old_cover_price)
-
-        # Skip if prices are invalid (zero or near-zero)
-        if new_target_price <= 0.001 or new_cover_price <= 0.001:
+        updated = reprice_portfolio(portfolio, market_prices)
+        if updated is None:
             return None, None
 
-        # Check if prices actually changed
-        price_changed = (
-            abs(new_target_price - old_target_price) > 0.001
-            or abs(new_cover_price - old_cover_price) > 0.001
-        )
-
-        if not price_changed:
-            return None, None
-
-        # Recalculate metrics
-        total_cost = new_target_price + new_cover_price
-        p_target = new_target_price
-        p_not_target = 1 - new_target_price
-        coverage = p_target + p_not_target * cover_probability
-        expected_profit = coverage - total_cost
-        loss_probability = p_not_target * (1 - cover_probability)
-
-        # Classify tier
-        new_tier = 4
-        new_tier_label = "LOW_COVERAGE"
-        for threshold, tier, label in TIER_THRESHOLDS:
-            if coverage >= threshold:
-                new_tier = tier
-                new_tier_label = label
-                break
-
-        # Build updated portfolio
-        updated = {
-            **portfolio,
-            "target_price": round(new_target_price, 4),
-            "cover_price": round(new_cover_price, 4),
-            "total_cost": round(total_cost, 4),
-            "profit": round(1.0 - total_cost, 4),
-            "profit_pct": (
-                round((1.0 - total_cost) / total_cost * 100, 2) if total_cost > 0 else 0
-            ),
-            "coverage": round(coverage, 4),
-            "loss_probability": round(loss_probability, 4),
-            "expected_profit": round(expected_profit, 4),
-            "tier": new_tier,
-            "tier_label": new_tier_label,
-        }
-
-        # Check for tier change
+        old_tier = portfolio.get("tier", 3)
         tier_change = None
-        if new_tier != old_tier:
+        if updated["tier"] != old_tier:
             tier_change = {
                 "pair_id": portfolio.get("pair_id"),
                 "old_tier": old_tier,
-                "new_tier": new_tier,
-                "coverage": round(coverage, 4),
+                "new_tier": updated["tier"],
+                "net_return": updated["net_return"],
             }
 
         return updated, tier_change
@@ -316,7 +328,7 @@ class PortfolioService:
         Get filtered portfolios.
 
         Args:
-            max_tier: Maximum tier to include (1-4)
+            max_tier: Maximum tier to include (1-3)
             profitable_only: Only return portfolios with positive expected profit
             limit: Maximum number to return
             offset: Number to skip
@@ -327,11 +339,7 @@ class PortfolioService:
         if self.should_reload():
             self.load_portfolios()
 
-        filtered = self._portfolios
-
-        # Apply tier filter
-        if max_tier < 4:
-            filtered = [p for p in filtered if p.get("tier", 4) <= max_tier]
+        filtered = [p for p in self._portfolios if p.get("tier", 3) <= max_tier]
 
         # Apply profitable filter
         if profitable_only:
@@ -361,7 +369,7 @@ class PortfolioService:
         profitable_count = 0
 
         for p in self._portfolios:
-            tier = p.get("tier", 4)
+            tier = p.get("tier", 3)
             tier_key = f"tier_{tier}"
             by_tier[tier_key] = by_tier.get(tier_key, 0) + 1
 

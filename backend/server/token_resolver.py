@@ -3,8 +3,13 @@ Token ID resolution and caching for Polymarket CLOB API.
 
 Handles the mapping between market IDs and CLOB token IDs.
 Token IDs are required for subscribing to the CLOB WebSocket.
+
+Markets are fetched in batches of 50 from /markets/keyset (bounded
+concurrency), which also leaves closed markets out, so dead books are never
+subscribed.
 """
 
+import asyncio
 import json
 
 import httpx
@@ -18,6 +23,26 @@ from core.paths import GAMMA_API_BASE_URL, LIVE_DIR
 # CONFIGURATION
 # =============================================================================
 REQUEST_TIMEOUT = 10.0
+TOP_PORTFOLIOS = 200  # Markets of the best-ranked portfolios get live prices
+KEYSET_BATCH = 50  # /markets/keyset ids per request (keeps URLs short)
+MAX_CONCURRENT_FETCHES = 8
+
+
+def _is_tradeable(market: dict) -> bool:
+    """Open for trading: subscribing to a closed market's book is wasted."""
+    return (
+        market.get("active") is True
+        and market.get("closed") is not True
+        and market.get("acceptingOrders") is not False
+    )
+
+
+def _event_id(market: dict, fallback: str | None) -> str:
+    """The Gamma event a market belongs to (Gamma no longer sends groupItemId)."""
+    events = market.get("events") or []
+    if events and isinstance(events[0], dict) and events[0].get("id"):
+        return str(events[0]["id"])
+    return str(fallback or market.get("id", ""))
 
 
 # =============================================================================
@@ -31,7 +56,9 @@ class TokenResolver:
 
     The Polymarket CLOB WebSocket requires token IDs (clobTokenIds) for
     subscription, not market IDs. This class maintains the bidirectional
-    mapping and handles refresh when portfolios.json changes.
+    mapping and handles refresh when portfolios.json or positions.json
+    changes. Markets come from the top portfolios plus every open position
+    (so positions outside the top portfolios still get live prices).
     """
 
     def __init__(self) -> None:
@@ -41,8 +68,9 @@ class TokenResolver:
         # Market ID → [yes_token_id, no_token_id]
         self._market_to_tokens: dict[str, list[str]] = {}
 
-        # File modification time for change detection
+        # File modification times for change detection
         self._portfolios_mtime: float | None = None
+        self._positions_mtime: float | None = None
 
         self._running = False
 
@@ -87,45 +115,43 @@ class TokenResolver:
         return self._market_to_tokens.copy()
 
     def should_refresh(self) -> bool:
-        """Check if token mapping needs refresh based on portfolios.json mtime."""
-        portfolios_path = LIVE_DIR / "portfolios.json"
-
+        """Check if token mapping needs refresh (portfolios/positions changed)."""
         # First load or no tokens
         if not self._token_map:
             return True
 
-        # File doesn't exist
-        if not portfolios_path.exists():
-            return False
-
-        # File modified
-        try:
-            current_mtime = portfolios_path.stat().st_mtime
-            if self._portfolios_mtime is None or current_mtime > self._portfolios_mtime:
-                logger.debug("portfolios.json modified, refresh needed")
-                return True
-        except OSError:
-            pass
+        for path, seen in (
+            (LIVE_DIR / "portfolios.json", self._portfolios_mtime),
+            (LIVE_DIR / "positions.json", self._positions_mtime),
+        ):
+            try:
+                if path.exists() and (seen is None or path.stat().st_mtime > seen):
+                    logger.debug(f"{path.name} modified, refresh needed")
+                    return True
+            except OSError:
+                pass
 
         return False
 
     async def refresh(self) -> None:
         """Reload market IDs and refetch token mapping from Gamma API."""
-        market_ids = await self._load_market_ids_from_portfolios()
+        market_events = await self._load_market_ids_from_portfolios()
+        for market_id in self._load_market_ids_from_positions():
+            market_events.setdefault(market_id, None)
 
-        if not market_ids:
-            logger.warning("No market IDs found in portfolios.json")
+        if not market_events:
+            logger.warning("No market IDs found in portfolios.json or positions")
             return
 
-        await self._fetch_token_map(market_ids)
+        await self._fetch_token_map(market_events)
 
-    async def _load_market_ids_from_portfolios(self) -> list[str]:
-        """Load unique market IDs from portfolios.json."""
+    async def _load_market_ids_from_portfolios(self) -> dict[str, str | None]:
+        """Market IDs of the top portfolios -> their event (group) ID."""
         portfolios_path = LIVE_DIR / "portfolios.json"
 
         if not portfolios_path.exists():
             logger.warning(f"portfolios.json not found at {portfolios_path}")
-            return []
+            return {}
 
         try:
             # Cache file mtime
@@ -134,88 +160,143 @@ class TokenResolver:
             data = json.loads(portfolios_path.read_text())
             portfolios = data.get("portfolios", []) if isinstance(data, dict) else data
 
-            market_ids = set()
-            for p in portfolios[:200]:  # Limit to top 200 portfolios
-                if target := p.get("target_market_id"):
-                    market_ids.add(str(target))
-                if cover := p.get("cover_market_id"):
-                    market_ids.add(str(cover))
+            # group_id is the Gamma event ID (groups are built per event)
+            market_events: dict[str, str | None] = {}
+            for p in portfolios[:TOP_PORTFOLIOS]:
+                for side in ("target", "cover"):
+                    if market_id := p.get(f"{side}_market_id"):
+                        market_events[str(market_id)] = p.get(f"{side}_group_id")
 
-            logger.info(f"Loaded {len(market_ids)} market IDs from portfolios.json")
-            return list(market_ids)
+            logger.info(
+                f"Loaded {len(market_events)} market IDs from portfolios.json"
+            )
+            return market_events
 
         except (json.JSONDecodeError, OSError) as e:
             logger.error(f"Error loading portfolios.json: {e}")
-            return []
+            return {}
 
-    async def _fetch_token_map(self, market_ids: list[str]) -> None:
-        """Fetch clobTokenIds from Gamma API for all markets."""
+    def _load_market_ids_from_positions(self) -> set[str]:
+        """Markets of recorded positions (read-only), so they stay priced."""
+        positions_path = LIVE_DIR / "positions.json"
+        try:
+            if positions_path.exists():
+                self._positions_mtime = positions_path.stat().st_mtime
+            # Imported here: core.positions imports the price service, which
+            # imports this module.
+            from core.positions.storage import PositionStorage
+
+            entries = PositionStorage(positions_path).load_all()
+        except Exception as e:
+            logger.warning(f"Could not read positions for price subscription: {e}")
+            return set()
+        ids = set()
+        for entry in entries:
+            for side in ("target", "cover"):
+                if market_id := entry.get(f"{side}_market_id"):
+                    ids.add(str(market_id))
+        return ids
+
+    async def _fetch_markets(
+        self, client: httpx.AsyncClient, batch: list[str]
+    ) -> list[dict]:
+        """One /markets/keyset call for up to KEYSET_BATCH market IDs.
+
+        Gamma's keyset endpoint leaves closed markets out by default.
+        """
+        try:
+            payload = await fetch_json_with_retry(
+                client,
+                f"{GAMMA_API_BASE_URL}/markets/keyset",
+                params=[("id", mid) for mid in batch] + [("limit", len(batch))],
+            )
+        except (
+            httpx.RequestError,
+            json.JSONDecodeError,
+            TransientError,
+            PermanentError,
+        ) as e:
+            logger.warning(f"Error fetching markets {batch[:3]}...: {e}")
+            return []
+        if isinstance(payload, dict):
+            return payload.get("markets", []) or []
+        return payload if isinstance(payload, list) else []
+
+    async def _fetch_token_map(self, market_events: dict[str, str | None]) -> None:
+        """Fetch token IDs from Gamma for all markets, batched and concurrent."""
         new_token_map: dict[str, dict] = {}
         new_market_to_tokens: dict[str, list[str]] = {}
 
+        ids = list(market_events)
+        batches = [ids[i : i + KEYSET_BATCH] for i in range(0, len(ids), KEYSET_BATCH)]
+        semaphore = asyncio.Semaphore(MAX_CONCURRENT_FETCHES)
+
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-            for market_id in market_ids:
+
+            async def fetch(batch: list[str]) -> list[dict]:
+                async with semaphore:
+                    return await self._fetch_markets(client, batch)
+
+            results = await asyncio.gather(*(fetch(b) for b in batches))
+
+        skipped_closed = 0
+        for market in (m for batch in results for m in batch):
+            market_id = str(market.get("id", ""))
+            if market_id not in market_events:
+                continue
+            if not _is_tradeable(market):
+                skipped_closed += 1
+                continue
+
+            # v1 clobTokenIds / v2 positionIds, chosen by version; the
+            # market WebSocket takes the same IDs for both
+            clob_token_ids = outcome_token_ids(market)
+            if len(clob_token_ids) < 2:
+                logger.warning(
+                    f"Market {market_id} has no usable token IDs "
+                    f"(version {market.get('version')!r})"
+                )
+                continue
+
+            # Get outcomes (YES/NO sides)
+            outcomes = market.get("outcomes", ["Yes", "No"])
+            if isinstance(outcomes, str):
                 try:
-                    market = await fetch_json_with_retry(
-                        client, f"{GAMMA_API_BASE_URL}/markets/{market_id}"
-                    )
-                    # v1 clobTokenIds / v2 positionIds, chosen by version; the
-                    # market WebSocket takes the same IDs for both
-                    clob_token_ids = outcome_token_ids(market)
+                    outcomes = json.loads(outcomes)
+                except json.JSONDecodeError:
+                    outcomes = ["Yes", "No"]
 
-                    if len(clob_token_ids) < 2:
-                        logger.warning(
-                            f"Market {market_id} has no usable token IDs "
-                            f"(version {market.get('version')!r})"
-                        )
-                        continue
+            question = market.get("question", "")
+            event_id = _event_id(market, market_events.get(market_id))
 
-                    # Get outcomes (YES/NO sides)
-                    outcomes = market.get("outcomes", ["Yes", "No"])
-                    if isinstance(outcomes, str):
-                        outcomes = json.loads(outcomes)
+            # Map tokens
+            yes_token = clob_token_ids[0]
+            no_token = clob_token_ids[1]
 
-                    question = market.get("question", "")
-                    event_id = str(
-                        market.get("groupItemId") or market.get("groupId") or market_id
-                    )
+            new_token_map[yes_token] = {
+                "market_id": market_id,
+                "question": question,
+                "side": outcomes[0] if outcomes else "Yes",
+                "event_id": event_id,
+            }
+            new_token_map[no_token] = {
+                "market_id": market_id,
+                "question": question,
+                "side": outcomes[1] if len(outcomes) > 1 else "No",
+                "event_id": event_id,
+            }
 
-                    # Map tokens
-                    yes_token = clob_token_ids[0]
-                    no_token = clob_token_ids[1]
-
-                    new_token_map[yes_token] = {
-                        "market_id": market_id,
-                        "question": question,
-                        "side": outcomes[0] if outcomes else "Yes",
-                        "event_id": event_id,
-                    }
-                    new_token_map[no_token] = {
-                        "market_id": market_id,
-                        "question": question,
-                        "side": outcomes[1] if len(outcomes) > 1 else "No",
-                        "event_id": event_id,
-                    }
-
-                    new_market_to_tokens[market_id] = [yes_token, no_token]
-
-                except (
-                    httpx.RequestError,
-                    json.JSONDecodeError,
-                    KeyError,
-                    TransientError,
-                    PermanentError,
-                ) as e:
-                    logger.warning(f"Error fetching market {market_id}: {e}")
-                    continue
+            new_market_to_tokens[market_id] = [yes_token, no_token]
 
         # Update maps
         self._token_map = new_token_map
         self._market_to_tokens = new_market_to_tokens
 
+        missing = len(market_events) - len(new_market_to_tokens) - skipped_closed
         logger.info(
             f"Token mapping updated: {len(new_token_map)} tokens "
-            f"({len(new_market_to_tokens)} markets)"
+            f"({len(new_market_to_tokens)} markets; {skipped_closed} closed, "
+            f"{missing} not returned or unusable)"
         )
 
 

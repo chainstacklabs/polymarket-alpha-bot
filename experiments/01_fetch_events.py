@@ -11,16 +11,18 @@ WHY WE NEED THIS
     Markets open, close and reprice constantly, so each run re-fetches.
 
 HOW IT WORKS
-    1. /tags/slug/{slug} → tag ID (per tag; tags are OR-ed, events deduped)
+    1. /tags/slug/{slug} → tag ID (per tag; tags are OR-ed, events deduped;
+       an unknown slug is a 404 and that tag is skipped with a warning)
     2. Paginate /events/keyset?tag_id=X (limit=200, follow next_cursor)
     3. Keep active, non-closed events and markets
     4. Keep markets with version "v1" (CTF) or "v2" (Protocol V2); drop
        missing/unknown versions
     5. Parse JSON-string fields (clobTokenIds, outcomes, outcomePrices)
 
-    Fees: /events/keyset omits feeSchedule. Production adds it for
-    fee-bearing markets via /markets/keyset?id=... (enrich_fees); this demo
-    skips that because grouping does not need it.
+    Fees: /events/keyset includes feesEnabled and feeSchedule on markets.
+    Production fills any missing feeSchedule via /markets/keyset?id=...
+    (enrich_fees, with limit=len(batch): the default page is 20 rows); this
+    demo skips that step.
 
 INPUT
     https://gamma-api.polymarket.com (public, no auth)
@@ -85,9 +87,12 @@ async def fetch_json(
             resp.raise_for_status()
             return resp.json()
         except (httpx.HTTPStatusError, httpx.RequestError) as e:
+            response = getattr(e, "response", None)
+            # 4xx other than 429 won't change on retry (e.g. unknown tag 404)
+            if response is not None and 400 <= response.status_code < 500 and response.status_code != 429:
+                raise
             if attempt == MAX_RETRIES:
                 raise
-            response = getattr(e, "response", None)
             delay = attempt * (2 if response is not None and response.status_code == 429 else 1)
             log.warning(f"Retry {attempt}/{MAX_RETRIES} for {endpoint}: {e}")
             await asyncio.sleep(delay)
@@ -194,7 +199,13 @@ async def main(tag_slugs: str, limit: int | None) -> None:
         all_events: dict[str, dict[str, Any]] = {}  # dedupe by event ID across tags
 
         for slug in tags:
-            tag = await fetch_json(client, f"/tags/slug/{slug}")
+            try:
+                tag = await fetch_json(client, f"/tags/slug/{slug}")
+            except httpx.HTTPStatusError as e:
+                # Gamma answers an unknown slug with 404: skip that tag
+                # instead of aborting the fetch for the others.
+                log.warning(f"Tag '{slug}' not found ({e.response.status_code}), skipping")
+                continue
             if not tag:
                 log.warning(f"Tag '{slug}' not found, skipping")
                 continue

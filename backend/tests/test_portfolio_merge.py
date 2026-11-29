@@ -1,8 +1,7 @@
-"""Incremental runs must add portfolios, not replace the whole set.
+"""The poller's incremental merge must add portfolios, not replace the set.
 
-Incremental expansion/validation only returns NEW pairs, and cached
-validated pairs carry no prices. Rebuilding from either alone wiped every
-portfolio found by earlier runs.
+The poller only expands pairs around one event; the rest of the portfolios
+come from the last pipeline run and must be kept.
 """
 
 from core.state import PipelineState
