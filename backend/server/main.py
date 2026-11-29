@@ -7,9 +7,11 @@ from dotenv import load_dotenv
 load_dotenv()  # Load .env before any modules that read env vars at import time
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from loguru import logger
 
 from core.market_poller import market_poller
+from core.positions.storage import PositionsFileError
 from server import __version__
 from server.price_aggregation import price_aggregation
 from server.routers import (
@@ -50,6 +52,13 @@ app = FastAPI(
 
 # CORS allow-list + refuse writes from foreign browser origins (see security.py)
 add_origin_protection(app)
+
+
+@app.exception_handler(PositionsFileError)
+async def positions_file_unreadable(request, exc: PositionsFileError):
+    """A corrupt positions.json: say so instead of a bare 500 (nothing was written)."""
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
+
 
 # Include routers
 app.include_router(data.router, prefix="/data", tags=["data"])

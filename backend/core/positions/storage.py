@@ -1,6 +1,7 @@
 """Position storage - JSON file with atomic writes and thread safety."""
 
 import json
+import shutil
 import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -13,6 +14,10 @@ POSITIONS_FILE = LIVE_DIR / "positions.json"
 
 # Global lock for thread-safe file operations
 _storage_lock = threading.Lock()
+
+
+class PositionsFileError(RuntimeError):
+    """positions.json can't be read; nothing is written to it until it's fixed."""
 
 
 @dataclass
@@ -101,15 +106,28 @@ class PositionStorage:
         if not self.path.exists():
             return []
         try:
-            return json.loads(self.path.read_text())
+            data = json.loads(self.path.read_text())
         except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse positions.json: {e}")
-            return []
+            data, reason = None, f"not valid JSON ({e})"
+        else:
+            reason = "not a list of positions"
+        if not isinstance(data, list):
+            # Reading it as empty would let the next write wipe every recorded
+            # position: refuse instead (the last good copy is in .bak).
+            msg = (
+                f"{self.path} is {reason}. Fix it or restore "
+                f"{self.path.name}.bak; nothing is written to it until then."
+            )
+            logger.error(msg)
+            raise PositionsFileError(msg)
+        return data
 
     def save_all(self, positions: list[dict]) -> None:
         """Atomic write all positions to file."""
         temp = self.path.with_suffix(".tmp")
         temp.write_text(json.dumps(positions, indent=2))
+        if self.path.exists():  # writers load (and so validate) it first
+            shutil.copy2(self.path, self.path.with_name(self.path.name + ".bak"))
         temp.replace(self.path)
         logger.debug(f"Saved {len(positions)} positions")
 
