@@ -962,13 +962,26 @@ class PositionService:
             cover_fee_stub = self._fee_cache.get(
                 entry["cover_market_id"], {"feesEnabled": False}
             )
+
             # Redeeming has no fees: only unresolved legs pay one to exit.
-            # The fee is charged on shares, not their dollar value.
-            target_shares = 0.0 if target_rates else target_wanted
-            cover_shares = 0.0 if cover_rates else cover_wanted
-            exit_fees = taker_fee(
-                target_shares, target_price, target_fee_stub
-            ) + taker_fee(cover_shares, cover_price, cover_fee_stub)
+            # Pairs merge for free (as `_calculate_pnl` values them); only
+            # the excess of either side is sold. The fee is charged on
+            # shares, not their dollar value.
+            def _exit_fee(wanted, unwanted, price, stub) -> float:
+                merged = min(wanted, unwanted)
+                return taker_fee(wanted - merged, price, stub) + taker_fee(
+                    unwanted - merged, 1 - price, stub
+                )
+
+            exit_fees = 0.0
+            if not target_rates:
+                exit_fees += _exit_fee(
+                    target_wanted, target_unwanted, target_price, target_fee_stub
+                )
+            if not cover_rates:
+                exit_fees += _exit_fee(
+                    cover_wanted, cover_unwanted, cover_price, cover_fee_stub
+                )
 
             current_value, pnl, pnl_pct = self._calculate_pnl(
                 cost,

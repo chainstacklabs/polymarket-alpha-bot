@@ -265,9 +265,9 @@ def test_v2_redeem_before_gamma_closes_goes_by_position_id(tmp_path):
 # ── service: what the actions read ──────────────────────────────────────
 
 
-def _service(tmp_path, chain: dict, fee_stub: dict) -> PositionService:
+def _service(tmp_path, chain: dict, fee_stub: dict, **entry) -> PositionService:
     storage = PositionStorage(tmp_path / "svc.json")
-    storage.add(_entry(target_unwanted_shares=0.0))
+    storage.add(_entry(**{"target_unwanted_shares": 0.0, **entry}))
     svc = PositionService(storage=storage, wallet=MagicMock())
     svc._bulk_fetch_fee_stubs = lambda ids: None
     svc._fee_cache = {"t": fee_stub, "c": fee_stub}
@@ -295,6 +295,20 @@ def test_exit_fee_estimate_is_charged_on_shares(tmp_path):
     # 10 shares at 0.5 per leg: 10 x 0.05 x 0.5 x 0.5 = 0.125 (dollars as
     # the size gave 0.0625).
     assert p_free.current_value - p_paid.current_value == pytest.approx(0.25)
+
+
+def test_exit_fee_estimate_skips_shares_that_merge(tmp_path):
+    # Target holds 10 wanted + 10 unwanted: valued as 10 merged pairs, which
+    # need no sale. Only the cover leg's 10 shares pay a fee (0.125).
+    chain = {"111": 10.0, "112": 10.0, "222": 10.0}
+    fee = {"feesEnabled": True, "feeSchedule": {"rate": 0.05, "exponent": 1}}
+    free = _service(
+        tmp_path / "a", chain, {"feesEnabled": False}, target_unwanted_shares=10.0
+    )
+    paid = _service(tmp_path / "b", chain, fee, target_unwanted_shares=10.0)
+    [p_free] = free._enrich_positions(free.storage.load_all())
+    [p_paid] = paid._enrich_positions(paid.storage.load_all())
+    assert p_free.current_value - p_paid.current_value == pytest.approx(0.125)
 
 
 def test_listing_reads_no_split_receipts(tmp_path):
