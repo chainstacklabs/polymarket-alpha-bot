@@ -108,12 +108,44 @@ def _order_status(raw: object) -> str:
     return status.removeprefix("ORDER_STATUS_")
 
 
-def _await_delayed_fill(client, order_id: str) -> Optional[tuple[float, float, str]]:
-    """Poll a delayed order until it settles: (shares, gross pUSD, status).
+def matched_gross(client, order) -> Optional[float]:
+    """pUSD before fees a matched SELL order received, from its trade records.
+
+    Each resting order it hit pays its own price; one on the other outcome
+    token (matched by merging) pays 1 - its price. None when the trades can't
+    be read or don't add up to the order's matched size.
+    """
+    total = shares = 0.0
+    try:
+        for trade_id in order.associate_trades:
+            for page in client.list_account_trades(id=trade_id):
+                for trade in page.items:
+                    if trade.taker_order_id != order.id:
+                        continue
+                    if trade.maker_orders:
+                        for maker in trade.maker_orders:
+                            amount, price = float(maker.matched_amount), float(maker.price)
+                            if str(maker.asset_id) != str(order.asset_id):
+                                price = 1 - price
+                            total += amount * price
+                            shares += amount
+                    else:
+                        total += float(trade.size) * float(trade.price)
+                        shares += float(trade.size)
+    except Exception:
+        return None
+    if shares <= 0 or abs(shares - float(order.size_matched)) > 0.01:
+        return None
+    return total
+
+
+def _await_delayed_fill(client, order_id: str) -> Optional[tuple[float, float, str, bool]]:
+    """Poll a delayed order until it settles: (shares, gross pUSD, status, estimated).
 
     None if it is still unsettled (or not visible) after
-    DELAYED_FILL_TIMEOUT_S. The gross is shares x the order's price, which
-    for a market sell is its floor: a lower bound on what the fill paid.
+    DELAYED_FILL_TIMEOUT_S. The gross comes from the order's trades; if they
+    can't be read it is shares x the order's floor price, a lower bound
+    (estimated=True).
     """
     deadline = time.monotonic() + DELAYED_FILL_TIMEOUT_S
     while True:
@@ -127,7 +159,10 @@ def _await_delayed_fill(client, order_id: str) -> Optional[tuple[float, float, s
             status = _order_status(order.status)
             if status not in ("LIVE", "DELAYED"):
                 shares = float(order.size_matched)
-                return shares, shares * float(order.price), status.lower()
+                gross = matched_gross(client, order) if shares > 0 else 0.0
+                if gross is None:
+                    return shares, shares * float(order.price), status.lower(), True
+                return shares, gross, status.lower(), False
         if time.monotonic() >= deadline:
             return None
         _sleep(DELAYED_FILL_POLL_S)
@@ -204,10 +239,14 @@ def sell_via_clob(
                 return ClobSell(
                     order_id=order_id, error=msg, pending=True, status=status
                 )
-            filled, gross, status = fill
+            filled, gross, status, estimated = fill
             logger.info(
                 f"Delayed order {order_id} settled {status}: {filled} shares, "
-                f">= {gross:.4f} pUSD before fees (order floor)"
+                + (
+                    f">= {gross:.4f} pUSD before fees (order floor)"
+                    if estimated
+                    else f"{gross:.4f} pUSD before fees (from its trades)"
+                )
             )
             if filled <= 0:
                 msg = f"Order {order_id} ended {status} without a fill"
