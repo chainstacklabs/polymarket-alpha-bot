@@ -292,10 +292,15 @@ async def estimate_buy_pair(req: BuyPairRequest):
         balances = await asyncio.to_thread(wallet_manager.get_balances)
 
         # Taker fee on selling each leg's unwanted side (`amount` shares at
-        # 1 - price). It comes out of the sale proceeds, not extra pUSD.
-        expected_fees = taker_fee(
-            req.amount_per_position, 1 - target_price, fee_stub(target_market)
-        ) + taker_fee(req.amount_per_position, 1 - cover_price, fee_stub(cover_market))
+        # 1 - price). It comes out of the sale proceeds, not extra pUSD. A
+        # split-only buy sells nothing, so it pays none.
+        expected_fees = 0.0
+        if not req.skip_clob_sell:
+            expected_fees = taker_fee(
+                req.amount_per_position, 1 - target_price, fee_stub(target_market)
+            ) + taker_fee(
+                req.amount_per_position, 1 - cover_price, fee_stub(cover_market)
+            )
         net_cost = total_cost + expected_fees
 
         return EstimateResponse(

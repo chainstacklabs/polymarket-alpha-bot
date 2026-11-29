@@ -199,10 +199,10 @@ def _order(status: str, matched: str, price: str = "0.45") -> MagicMock:
     return o
 
 
-def _trades(client, shares: float, price: float) -> None:
+def _trades(client, shares: float, price: float, status: str = "CONFIRMED") -> None:
     """The delayed order's trade records: one maker filled at `price`."""
     maker = MagicMock(asset_id="tok", price=price, matched_amount=shares)
-    trade = MagicMock(taker_order_id="0xdelayed", maker_orders=[maker])
+    trade = MagicMock(taker_order_id="0xdelayed", maker_orders=[maker], status=status)
     client.list_account_trades.return_value = [MagicMock(items=[trade])]
 
 
@@ -268,6 +268,29 @@ def test_delayed_order_that_ends_unmatched_is_unfilled(monkeypatch):
     assert r.pending is False
     assert r.filled == 0.0
     assert "without a fill" in r.error
+
+
+def test_pending_sell_whose_trade_failed_books_no_fill():
+    # Ten shares matched at 0.40, but the trade's settlement failed: the
+    # shares never left the wallet and no pUSD came in.
+    from core.trading.clob import resolve_order
+
+    client = _client()
+    client.get_order.return_value = _order("MATCHED", "10")
+    _trades(client, 10.0, 0.4, status="FAILED")
+    r = resolve_order(client, "0xdelayed")
+    assert r is not None
+    assert r.filled == 0.0 and r.proceeds == 0.0
+    assert "without a fill" in r.error
+
+
+def test_pending_sell_whose_trade_is_still_mining_stays_pending():
+    from core.trading.clob import resolve_order
+
+    client = _client()
+    client.get_order.return_value = _order("MATCHED", "10")
+    _trades(client, 10.0, 0.4, status="MINED")
+    assert resolve_order(client, "0xdelayed") is None
 
 
 # ── tick grid ──────────────────────────────────────────────────────────

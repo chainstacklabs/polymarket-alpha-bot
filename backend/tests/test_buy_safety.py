@@ -366,3 +366,15 @@ def test_estimate_does_not_require_fees_up_front(monkeypatch, tmp_path):
     # Each unwanted side: 10 shares at 0.4 -> 10 x 0.05 x 0.4 x 0.6 = 0.12
     assert body["expected_fees"] == pytest.approx(0.24)
     assert body["sufficient_balance"] is True
+
+
+def test_estimate_quotes_no_sale_fees_for_a_split_only_buy(monkeypatch, tmp_path):
+    # skip_clob_sell places no sell, so no taker fee can be charged.
+    fees = {"fees_enabled": True, "fee_schedule": {"rate": 0.05, "exponent": 1}}
+    ex, _ = _executor({"t": _market("t", **fees), "c": _market("c", **fees)}, pusd=20.0)
+    http, _ = _app(monkeypatch, tmp_path, ex)
+    body = http.post(
+        "/trading/buy-pair/estimate", json={**BODY, "skip_clob_sell": True}
+    ).json()
+    assert body["expected_fees"] == 0.0
+    assert body["net_cost"] == pytest.approx(20.0)

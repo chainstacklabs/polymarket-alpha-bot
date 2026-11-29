@@ -147,3 +147,43 @@ def test_deploy_persists_for_its_own_wallet(tmp_path):
     ):
         assert wm.deploy_deposit_wallet() == "0xDeposit"
     assert wm.storage.load()["deposit_wallet_address"] == "0xDeposit"
+
+
+def test_replace_waits_for_a_deposit_address_write_in_progress(tmp_path):
+    """The deploy worker checks the owner and then writes the file. If
+    replace + generate ran between the two, A's stale record overwrote B's
+    file, and B's encrypted key with it."""
+    import threading
+
+    wm = _manager(tmp_path)
+    old = wm.generate("pw-old-123")
+    storage = wm.storage
+    in_write, release = threading.Event(), threading.Event()
+    real_write = storage._write
+
+    def paused_write(data):
+        if threading.current_thread().name == "deploy":
+            in_write.set()  # owner check passed, write not done yet
+            release.wait(2)
+        return real_write(data)
+
+    storage._write = paused_write
+    deploy = threading.Thread(
+        target=storage.set_deposit_wallet, args=("0xDepositOfA", old), name="deploy"
+    )
+    deploy.start()
+    assert in_write.wait(2)
+
+    replacer = threading.Thread(
+        target=lambda: (wm.replace(), wm.generate("pw-new-123")), name="replace"
+    )
+    replacer.start()
+    replacer.join(0.3)  # it must wait for the write in progress
+    release.set()
+    deploy.join(2)
+    replacer.join(5)
+
+    new = storage.load()
+    assert new["address"] != old  # B's file survived
+    assert "deposit_wallet_address" not in new
+    wm.unlock("pw-new-123")  # B's key is intact
