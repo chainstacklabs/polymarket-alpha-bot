@@ -502,6 +502,28 @@ def test_resubscribe_marks_the_replaced_tokens_stale():
     assert queue.get_nowait() == {"type": "disconnected", "token_ids": ["a", "b"]}
 
 
+def test_disconnect_notice_waits_for_room_in_a_full_queue(monkeypatch):
+    monkeypatch.setattr(clob_websocket, "RECONNECT_BASE_SECONDS", 10)
+
+    def refuse(url, **kwargs):
+        raise OSError("connection refused")
+
+    async def scenario():
+        queue = asyncio.Queue(maxsize=1)
+        queue.put_nowait({"type": "book"})  # consumer behind: queue full
+        client = ClobWebSocketClient(queue, connect=refuse)
+        await client.start(["a"])
+        await asyncio.sleep(0.02)
+        queue.get_nowait()  # consumer catches up
+        try:
+            return await asyncio.wait_for(queue.get(), 1)
+        finally:
+            await client.stop()
+
+    notice = asyncio.run(scenario())
+    assert notice == {"type": "disconnected", "token_ids": ["a"]}
+
+
 def test_many_tokens_open_several_connections():
     opened = []
 
