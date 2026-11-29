@@ -128,6 +128,7 @@ class SideExitResponse(BaseModel):
     sold_unwanted: float = 0.0
     recovered: float = 0.0
     error: Optional[str] = None
+    pending: bool = False  # a sell is still open on the exchange
 
 
 class ExitResponse(BaseModel):
@@ -392,6 +393,7 @@ async def exit_position(position_id: str, req: ExitRequest = ExitRequest()):
                 sold_unwanted=result.target.sold_unwanted,
                 recovered=result.target.recovered,
                 error=result.target.error,
+                pending=result.target.pending,
             ),
             cover=SideExitResponse(
                 merged=result.cover.merged,
@@ -400,6 +402,7 @@ async def exit_position(position_id: str, req: ExitRequest = ExitRequest()):
                 sold_unwanted=result.cover.sold_unwanted,
                 recovered=result.cover.recovered,
                 error=result.cover.error,
+                pending=result.cover.pending,
             ),
             total_recovered=result.total_recovered,
             message=result.message,

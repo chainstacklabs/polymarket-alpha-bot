@@ -16,6 +16,7 @@ from polymarket import SecureClient
 from core.positions.manager import (
     REDEEM_NOT_READY,
     PositionManager,
+    SellResult,
     SideExitResult,
 )
 from core.positions.service import PositionService
@@ -198,6 +199,26 @@ def test_exit_message_counts_unwanted_tokens_sold(tmp_path):
     assert result.message == (
         "Target: merged $2.00; Target: sold 5.0 unwanted tokens; Cover: sold 3.0 tokens"
     )
+
+
+def test_exit_reports_a_delayed_sell_as_pending(tmp_path):
+    pm, _ = _manager(tmp_path, _live())
+    pm.sell_position_tokens = AsyncMock(
+        return_value=SellResult(
+            success=False,
+            token_id="111",
+            amount=0.0,
+            order_id="0xd",
+            filled=False,
+            recovered_value=0.0,
+            error="Order delayed: fill not known yet",
+            pending=True,
+            order_status="delayed",
+        )
+    )
+    side = asyncio.run(pm._exit_side("pos1", "target", 10.0, 0.0, slippage=10))
+    assert side.pending and side.sold_wanted == 0
+    assert not asyncio.run(pm._exit_side("pos1", "cover", 0.0, 0.0, 10)).pending
 
 
 # ── redeem right after resolution (Gamma not closed yet) ────────────────
