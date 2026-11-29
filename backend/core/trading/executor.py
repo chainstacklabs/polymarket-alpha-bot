@@ -68,6 +68,9 @@ class TradeResult:
     # Sell accepted but its fill not known yet (a "delayed" order).
     clob_pending: bool = False
     clob_status: Optional[str] = None
+    # Relayer transaction ID of a split submitted but not confirmed or failed
+    # when the SDK stopped waiting: it may still go through.
+    split_unconfirmed: Optional[str] = None
 
 
 @dataclass
@@ -78,6 +81,15 @@ class BuyPairResult:
     cover: TradeResult
     total_spent: float
     final_balances: dict
+
+
+class SplitUnconfirmed(Exception):
+    """The relayer took the split but hadn't confirmed or failed it when the
+    SDK stopped waiting (its TimeoutError). Not a failure: it may still land."""
+
+    def __init__(self, transaction_id: str):
+        super().__init__(transaction_id)
+        self.transaction_id = transaction_id
 
 
 def untradable_reason(info: MarketInfo) -> Optional[str]:
@@ -159,11 +171,17 @@ class TradingExecutor:
         on-chain tx hash. The SDK resolves NegRisk routing internally.
         Blocking: run it in a worker thread.
         """
+        from polymarket.errors import TimeoutError as SdkTimeout
+
         handle = client.split_position(
             condition_id=condition_id,
             amount=to_base_units(amount_usd),  # pUSD base units (6 decimals)
         )
-        outcome = handle.wait()
+        try:
+            outcome = handle.wait()
+        except SdkTimeout as e:
+            # A failed transaction raises TransactionFailedError instead.
+            raise SplitUnconfirmed(str(handle.transaction_id)) from e
         tx_hash = outcome.transaction_hash
         logger.info(f"Split via deposit wallet: {tx_hash}")
         return tx_hash
@@ -229,6 +247,14 @@ class TradingExecutor:
                 split_tx = await asyncio.to_thread(
                     self._split_position, client, market.condition_id, amount
                 )
+            except SplitUnconfirmed as e:
+                result = failed(
+                    f"Split submitted (relayer transaction {e.transaction_id}) "
+                    "but not confirmed in time; it may still go through. Check "
+                    "the deposit wallet's balances before buying again."
+                )
+                result.split_unconfirmed = e.transaction_id
+                return result
             except Exception as e:
                 return failed(f"Split failed: {e}")
 
@@ -410,6 +436,22 @@ class TradingExecutor:
 
             results: dict[str, TradeResult] = {}
             for leg, info, position in legs:
+                pending = next(
+                    (k for k, r in results.items() if r.split_unconfirmed), None
+                )
+                if pending:
+                    # Don't spend more until that split's outcome is known.
+                    results[leg] = TradeResult(
+                        success=False,
+                        market_id=info.market_id,
+                        position=position,
+                        amount=amount,
+                        split_tx=None,
+                        clob_order_id=None,
+                        clob_filled=False,
+                        error=f"Not bought: the {pending} split isn't confirmed yet",
+                    )
+                    continue
                 logger.info(f"Buying {leg}: {position} on {info.market_id}")
                 try:
                     results[leg] = await self.buy_single_position(

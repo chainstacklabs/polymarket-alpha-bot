@@ -53,6 +53,8 @@ class TradeResultModel(BaseModel):
     # (a "delayed" order): not the same as unfilled.
     pending: bool = False
     order_status: Optional[str] = None
+    # Relayer transaction of a split not confirmed in time (may still land).
+    split_unconfirmed: Optional[str] = None
 
 
 class BuyPairResponse(BaseModel):
@@ -95,6 +97,8 @@ def _leg_shares(side: str, leg) -> dict[str, float]:
 def _leg_warning(side: str, leg) -> Optional[str]:
     if not leg.error:
         return None
+    if leg.split_unconfirmed:
+        return f"{side} split unconfirmed: {leg.error}"
     if not leg.split_tx:
         return f"{side} split failed: {leg.error}"
     if leg.clob_pending:
@@ -171,6 +175,7 @@ def _trade_model(leg) -> TradeResultModel:
         error=leg.error,
         pending=leg.clob_pending,
         order_status=leg.clob_status,
+        split_unconfirmed=leg.split_unconfirmed,
     )
 
 

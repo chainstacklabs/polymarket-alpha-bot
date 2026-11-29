@@ -198,6 +198,38 @@ def test_failed_split_costs_nothing():
     assert result.total_spent == 10.0
 
 
+def test_split_wait_timeout_is_unconfirmed_not_failed():
+    """The SDK's TimeoutError means the relayer hasn't decided yet: the split
+    may still go through. Keep its transaction ID and split nothing more."""
+    from polymarket.errors import TimeoutError as SdkTimeout
+
+    ex, _ = _executor(MARKETS)
+    client = _client()
+    handle = client.split_position.return_value
+    handle.transaction_id = "rtx-1"
+    handle.wait.side_effect = SdkTimeout("Timed out waiting for transaction rtx-1")
+    result = _buy(ex, client)
+    client.split_position.assert_called_once()  # the cover leg wasn't split
+    assert result.target.split_unconfirmed == "rtx-1"
+    assert "rtx-1" in result.target.error and "may still" in result.target.error
+    assert not result.cover.split_tx and "target split" in result.cover.error
+    assert result.success is False
+
+
+def test_split_that_failed_on_chain_stays_a_zero_spend_failure():
+    from polymarket.errors import TransactionFailedError
+
+    ex, _ = _executor(MARKETS)
+    client = _client()
+    client.split_position.return_value.wait.side_effect = TransactionFailedError(
+        "reverted"
+    )
+    result = _buy(ex, client)
+    assert result.target.split_unconfirmed is None
+    assert result.target.error == "Split failed: reverted"
+    assert result.total_spent == 0.0
+
+
 def test_sdk_calls_run_off_the_event_loop():
     import threading
 
