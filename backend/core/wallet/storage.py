@@ -1,6 +1,7 @@
 """Encrypted wallet file storage."""
 
 import json
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NotRequired, TypedDict
@@ -21,6 +22,12 @@ class WalletData(TypedDict):
     relayer_salt: NotRequired[str]
 
 
+# Every change to the wallet file holds this: the deploy worker thread's
+# check-then-write must not interleave with replace/generate on the event
+# loop. Held only for file I/O, never across relayer waits.
+_file_lock = threading.Lock()
+
+
 class WalletStorage:
     """Manages encrypted wallet storage on disk."""
 
@@ -37,7 +44,8 @@ class WalletStorage:
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         backup = self.path.with_name(f"{self.path.name}.replaced-{stamp}")
-        self.path.rename(backup)
+        with _file_lock:
+            self.path.rename(backup)
         return backup
 
     def load(self) -> WalletData | None:
@@ -75,20 +83,22 @@ class WalletStorage:
             data["relayer_salt"] = relayer_salt
             data["relayer_address"] = relayer_address
 
-        return self._write(data)
+        with _file_lock:
+            return self._write(data)
 
     def set_relayer(
         self, relayer_api_key: str, relayer_address: str, password: str
     ) -> WalletData:
         """Attach/replace relayer credentials on an existing wallet (key encrypted)."""
-        data = self.load()
-        if not data:
-            raise ValueError("No wallet found")
         enc_relayer, relayer_salt = encrypt_private_key(relayer_api_key, password)
-        data["encrypted_relayer_key"] = enc_relayer
-        data["relayer_salt"] = relayer_salt
-        data["relayer_address"] = relayer_address
-        return self._write(data)
+        with _file_lock:
+            data = self.load()
+            if not data:
+                raise ValueError("No wallet found")
+            data["encrypted_relayer_key"] = enc_relayer
+            data["relayer_salt"] = relayer_salt
+            data["relayer_address"] = relayer_address
+            return self._write(data)
 
     def set_deposit_wallet(self, deposit_wallet_address: str, owner: str) -> WalletData:
         """Persist the (public) derived deposit-wallet address of `owner`'s key.
@@ -96,16 +106,18 @@ class WalletStorage:
         Refuses if the stored wallet is no longer `owner` (replaced while a
         deploy waited on the relayer): its key wouldn't control that address.
         """
-        data = self.load()
-        if not data:
-            raise ValueError("No wallet found")
-        if data["address"].lower() != str(owner).lower():
-            raise ValueError(
-                "The wallet changed while its deposit wallet was being set up; "
-                "nothing was saved. Unlock the current wallet and deploy again."
-            )
-        data["deposit_wallet_address"] = deposit_wallet_address
-        return self._write(data)
+        with _file_lock:
+            data = self.load()
+            if not data:
+                raise ValueError("No wallet found")
+            if data["address"].lower() != str(owner).lower():
+                raise ValueError(
+                    "The wallet changed while its deposit wallet was being set "
+                    "up; nothing was saved. Unlock the current wallet and "
+                    "deploy again."
+                )
+            data["deposit_wallet_address"] = deposit_wallet_address
+            return self._write(data)
 
     def decrypt(self, password: str) -> str:
         """Decrypt and return the EOA private key."""
