@@ -65,6 +65,15 @@ def test_missing_or_stale_ask_keeps_the_last_price():
     assert (out["target_price"], out["cover_price"]) == (0.3, 0.45)
 
 
+def test_expired_cached_quote_is_not_replayed():
+    old = datetime.now(timezone.utc) - timedelta(
+        seconds=pa_module.PRICE_STALE_SECONDS + 5
+    )
+    fresh = datetime.now(timezone.utc)
+    assert ps_module.live_ask({**_quote(yes_ask=0.2), "updated_at": old}, "YES") is None
+    assert ps_module.live_ask({**_quote(yes_ask=0.2), "updated_at": fresh}, "YES") == 0.2
+
+
 def test_rest_endpoint_reprices_by_market_id():
     ports = [_portfolio("a", "t1", "c1"), _portfolio("b", "t2", "c2")]
     out = recalculate_portfolios_with_live_prices(
@@ -115,6 +124,14 @@ def test_empty_book_does_not_break_the_batch(service, tmp_path):
         }
     )
     assert [p["pair_id"] for p in delta.changed] == ["b"]
+
+
+def test_full_reload_carries_the_incoming_quotes(service, tmp_path):
+    _write(tmp_path, [_portfolio("a", "ta", "ca", target=0.5)])
+    service.get_summary()  # another caller loads the file first
+    delta = service.update_prices({"ta": _quote(yes_ask=0.3)})
+    assert delta.full_reload
+    assert delta.all_portfolios[0]["target_price"] == 0.3
 
 
 def test_content_change_with_same_count_triggers_full_reload(service, tmp_path):
@@ -181,6 +198,34 @@ def test_prices_go_stale_on_disconnect_and_with_age(aggregator):
     assert aggregator.get_market_prices()["m"]["stale"] is True
 
 
+def test_disconnect_staleness_reaches_portfolio_clients(aggregator):
+    now = datetime.now(timezone.utc)
+    event = {"token_id": "y", "bid": 0.4, "ask": 0.42, "timestamp": now}
+    asyncio.run(aggregator._process_price_event(event))
+    aggregator._changed_markets.clear()  # the batch loop sent it
+
+    asyncio.run(aggregator._process_price_event({"type": "disconnected", "token_ids": ["y"]}))
+    assert aggregator._changed_markets == {"m"}  # next batch sends stale=True
+
+
+def test_disconnected_token_book_is_not_used_for_quotes(aggregator):
+    now = datetime.now(timezone.utc)
+    asyncio.run(
+        aggregator._process_price_event(
+            {"token_id": "y", "bid": 0.4, "ask": 0.42, "timestamp": now}
+        )
+    )
+    asyncio.run(aggregator._process_price_event({"type": "disconnected", "token_ids": ["y"]}))
+    asyncio.run(
+        aggregator._process_price_event(
+            {"token_id": "n", "bid": 0.55, "ask": 0.57, "timestamp": now}
+        )
+    )
+    m = aggregator.get_market_prices()["m"]
+    # YES ask mirrored from the live NO bid, not YES's pre-disconnect 0.42
+    assert (m["yes_ask"], m["no_ask"], m["stale"]) == (0.45, 0.57, False)
+
+
 def test_unsubscribed_markets_are_forgotten(aggregator):
     aggregator._market_prices["gone"] = {"yes": 0.5}
     aggregator._token_prices["gone_token"] = {"bid": 0.5}
@@ -235,6 +280,105 @@ def test_resolver_batches_skips_closed_and_uses_event_ids(monkeypatch, tmp_path)
     assert resolver.get_tokens_for_market("2") == []  # closed: not subscribed
     assert resolver.get_token_metadata("11")["event_id"] == "ev1"
     assert resolver.get_token_metadata("31")["event_id"] == "group3"  # fallback
+
+
+def _gamma_keyset(monkeypatch, failing=(), paused=()):
+    """Patch Gamma: batches containing a `failing` id exhaust their retries;
+    `paused` markets are open but not accepting orders."""
+
+    async def fake_fetch(client, url, params=None):
+        ids = [v for k, v in params if k == "id"]
+        if any(i in failing for i in ids):
+            raise tr_module.TransientError("exhausted retries")
+        markets = [_gamma_market(i) for i in ids]
+        for m in markets:
+            if m["id"] in paused:
+                m["acceptingOrders"] = False
+        return {"markets": markets}
+
+    monkeypatch.setattr(tr_module, "fetch_json_with_retry", fake_fetch)
+
+
+def test_failed_batch_keeps_its_subscriptions_and_is_retried(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    monkeypatch.setattr(tr_module, "KEYSET_BATCH", 2)
+    resolver = tr_module.TokenResolver()
+    markets = {i: None for i in ("1", "2", "3", "4")}
+
+    _gamma_keyset(monkeypatch)
+    asyncio.run(resolver._fetch_token_map(markets))
+    assert not resolver.should_refresh()
+
+    _gamma_keyset(monkeypatch, failing={"1"})  # batch [1, 2] fails
+    asyncio.run(resolver._fetch_token_map(markets))
+    assert set(resolver.get_all_market_tokens()) == {"1", "2", "3", "4"}
+    monkeypatch.setattr(tr_module, "FAILED_BATCH_RETRY_SECONDS", 0)
+    assert resolver.should_refresh()  # retried without a file change
+
+    _gamma_keyset(monkeypatch)
+    asyncio.run(resolver._fetch_token_map(markets))
+    assert not resolver.should_refresh()
+
+
+def test_paused_markets_are_rechecked_until_they_trade(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    resolver = tr_module.TokenResolver()
+    markets = {"1": None, "2": None}
+
+    _gamma_keyset(monkeypatch, paused={"2"})
+    asyncio.run(resolver._fetch_token_map(markets))
+    assert set(resolver.get_all_market_tokens()) == {"1"}  # 2 not subscribed
+    assert not resolver.should_refresh()
+    monkeypatch.setattr(tr_module, "UNTRADEABLE_RECHECK_SECONDS", 0)
+    assert resolver.should_refresh()
+
+    _gamma_keyset(monkeypatch)
+    asyncio.run(resolver._fetch_token_map(markets))
+    assert set(resolver.get_all_market_tokens()) == {"1", "2"}
+    assert not resolver.should_refresh()
+
+
+def _subscribed_resolver():
+    resolver = tr_module.TokenResolver()
+    resolver._token_map = {"t1": {"market_id": "m"}, "t2": {"market_id": "m"}}
+    resolver._market_to_tokens = {"m": ["t1", "t2"]}
+    return resolver
+
+
+def test_empty_sources_clear_subscriptions(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    _write(tmp_path, [])  # last portfolio gone, no positions file
+    resolver = _subscribed_resolver()
+    asyncio.run(resolver.refresh())
+    assert resolver.get_all_market_tokens() == {}
+    assert not resolver.should_refresh()  # quiet until a file changes
+
+
+def test_unreadable_portfolios_keep_the_last_subscriptions(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    (tmp_path / "portfolios.json").write_text("{not json")
+    resolver = _subscribed_resolver()
+    asyncio.run(resolver.refresh())
+    assert resolver.get_all_market_tokens() == {"m": ["t1", "t2"]}
+
+
+def test_deleting_a_source_file_triggers_one_refresh(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    _write(tmp_path, [_portfolio("a", "t", "c")])
+    (tmp_path / "positions.json").write_text(json.dumps([{"target_market_id": "p"}]))
+
+    async def fake_map(self, market_events):
+        self._token_map = {"x": {"market_id": "t"}}
+
+    monkeypatch.setattr(tr_module.TokenResolver, "_fetch_token_map", fake_map)
+    resolver = tr_module.TokenResolver()
+    asyncio.run(resolver.refresh())
+    assert not resolver.should_refresh()
+
+    (tmp_path / "positions.json").unlink()
+    assert resolver.should_refresh()
+    asyncio.run(resolver.refresh())
+    assert not resolver.should_refresh()  # absent and already seen absent
 
 
 def test_resolver_includes_open_position_markets(monkeypatch, tmp_path):
@@ -339,12 +483,62 @@ def test_backoff_is_not_reset_by_a_short_lived_connection(monkeypatch):
     async def scenario():
         client = ClobWebSocketClient(asyncio.Queue(), connect=lambda u, **k: SilentSocket())
         await client.start(["a"])
-        while len(delays) < 3:
-            await real_sleep(0.01)
-        await client.stop()
+        try:
+            deadline = asyncio.get_running_loop().time() + 5
+            while len(delays) < 3:
+                if asyncio.get_running_loop().time() > deadline:
+                    pytest.fail(f"only {len(delays)} reconnects in 5 s: {delays}")
+                await real_sleep(0.01)
+        finally:
+            await client.stop()
 
     asyncio.run(scenario())
     assert delays[:3] == [backoff_seconds(0), backoff_seconds(1), backoff_seconds(2)]
+
+
+def test_resubscribe_marks_the_replaced_tokens_stale():
+    opened = []
+
+    def connect(url, **kwargs):
+        opened.append(SilentSocket())
+        return opened[-1]
+
+    async def scenario():
+        queue = asyncio.Queue()
+        client = ClobWebSocketClient(queue, connect=connect)
+        await client.start(["a", "b"])
+        await asyncio.sleep(0.01)
+        await client.resubscribe(["a", "b"])  # unchanged: nothing happens
+        unchanged = queue.qsize()
+        await client.resubscribe(["a", "b", "c"])
+        await client.stop()
+        return unchanged, queue
+
+    unchanged, queue = asyncio.run(scenario())
+    assert unchanged == 0
+    assert queue.get_nowait() == {"type": "disconnected", "token_ids": ["a", "b"]}
+
+
+def test_disconnect_notice_waits_for_room_in_a_full_queue(monkeypatch):
+    monkeypatch.setattr(clob_websocket, "RECONNECT_BASE_SECONDS", 10)
+
+    def refuse(url, **kwargs):
+        raise OSError("connection refused")
+
+    async def scenario():
+        queue = asyncio.Queue(maxsize=1)
+        queue.put_nowait({"type": "book"})  # consumer behind: queue full
+        client = ClobWebSocketClient(queue, connect=refuse)
+        await client.start(["a"])
+        await asyncio.sleep(0.02)
+        queue.get_nowait()  # consumer catches up
+        try:
+            return await asyncio.wait_for(queue.get(), 1)
+        finally:
+            await client.stop()
+
+    notice = asyncio.run(scenario())
+    assert notice == {"type": "disconnected", "token_ids": ["a"]}
 
 
 def test_many_tokens_open_several_connections():

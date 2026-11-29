@@ -166,11 +166,15 @@ class ClobWebSocketClient:
         Update subscription with new token IDs.
 
         Closes the current connections and opens new ones for the new tokens.
+        The closed connections' tokens are marked stale (a cancelled loop
+        sends no disconnect notice) until the new snapshots arrive.
         """
         if list(token_ids) == self._token_ids and self._tasks:
             return
         logger.info(f"Resubscribing to {len(token_ids)} tokens")
         await self._cancel_all()
+        if self._token_ids:
+            await self._notify_disconnected(self._token_ids)
         if self._running:
             self._spawn(token_ids)
 
@@ -207,7 +211,7 @@ class ClobWebSocketClient:
 
             if not self._running:
                 break
-            self._notify_disconnected(token_ids)
+            await self._notify_disconnected(token_ids)
 
             # Reset the backoff only after a connection that stayed up
             if (
@@ -254,13 +258,12 @@ class ClobWebSocketClient:
                 await ws.close()
                 return
 
-    def _notify_disconnected(self, token_ids: list[str]) -> None:
-        try:
-            self._price_queue.put_nowait(
-                {"type": "disconnected", "token_ids": list(token_ids)}
-            )
-        except asyncio.QueueFull:
-            logger.warning("Price queue full, dropping disconnect notice")
+    async def _notify_disconnected(self, token_ids: list[str]) -> None:
+        """Queue a disconnect notice, waiting for room if the queue is full:
+        dropping it would leave the tokens' last prices looking fresh."""
+        await self._price_queue.put(
+            {"type": "disconnected", "token_ids": list(token_ids)}
+        )
 
     async def _message_loop(self, ws, last_seen: list[float]) -> None:
         """Process incoming WebSocket messages."""

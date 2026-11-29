@@ -248,7 +248,7 @@ async def fetch_sample_token_map(count: int) -> tuple[dict[str, dict], dict[str,
 
     token_map: dict[str, dict] = {}
     market_tokens: dict[str, list[str]] = {}
-    for market in markets:
+    for market in filter(is_tradeable, markets):  # same rule as explicit IDs
         add_market_tokens(token_map, market, market_tokens)
     log.info(f"Sample: {len(token_map)} token IDs from {len(markets)} top-volume markets")
     return token_map, market_tokens
@@ -361,6 +361,10 @@ class PolymarketPriceStream:
 
             if not self._running:
                 break
+            # Production marks these books stale and stops quoting from them;
+            # drop them so the asks shown come only from fresh snapshots
+            for token_id in token_ids:
+                self.last_prices.pop(token_id, None)
             if connected_at and time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS:
                 failures = 0
             delay = backoff_seconds(failures)
@@ -497,11 +501,11 @@ class PolymarketPriceStream:
             if not best_bid and not best_ask:
                 continue  # nothing to show (production skips these too)
 
-            # Update cache
-            prev = self.last_prices.get(asset_id, {})
+            # Update cache; a side missing from the update is cleared, as in
+            # production, so the other token's mirrored price takes over
             self.last_prices[asset_id] = {
-                "bid": float(best_bid) if best_bid else prev.get("bid"),
-                "ask": float(best_ask) if best_ask else prev.get("ask"),
+                "bid": float(best_bid) if best_bid else None,
+                "ask": float(best_ask) if best_ask else None,
                 "time": receive_time,
             }
 

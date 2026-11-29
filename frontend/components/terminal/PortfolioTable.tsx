@@ -42,13 +42,13 @@ const COLUMN_HINTS: Record<string, ColumnHint> = {
     title: 'Backup bet',
     beginner:
       'Your hedge position. If main bet loses, this one wins — guaranteeing you get $1 back.',
-    pro: "Covers the main bet's failure case. Combined cost < $1 = arbitrage.",
+    pro: "Covers the main bet's failure case. A combined ask under $1 is not enough on its own: fees can still make the net return negative.",
   },
   confidence: {
     title: 'AI confidence',
     beginner:
       'How confident the AI is that this strategy is logically valid (events truly cover all outcomes).',
-    pro: 'Primary sort key. 80%+ is high confidence.',
+    pro: 'Display only: rows sort by tier, then net return. 80%+ is high confidence.',
   },
   cost: {
     title: 'Total cost',
@@ -275,7 +275,6 @@ export function PortfolioTable({
             {rowVirtualizer.getVirtualItems().map((virtualRow) => {
               const index = virtualRow.index
               const p = portfolios[index]
-              const isProfitable = p.expected_profit > 0.001
               // expected_profit is $ per share pair; show it relative to cost
               const returnPct =
                 p.total_cost > 0 ? (p.expected_profit / p.total_cost) * 100 : 0
@@ -407,7 +406,7 @@ export function PortfolioTable({
                   </div>
                   <div className={`${styles.cellPadding} w-[7%]`}>
                     <span
-                      className={`${styles.fontSize} font-mono font-medium ${isProfitable ? 'text-emerald' : 'text-rose'}`}
+                      className={`${styles.fontSize} font-mono font-medium ${returnPct > 0 ? 'text-emerald' : 'text-rose'}`}
                     >
                       {returnPct > 0 ? '+' : ''}
                       {returnPct.toFixed(1)}%

@@ -33,7 +33,7 @@ import httpx
 from loguru import logger
 
 from core.http_retry import fetch_json_with_retry
-from core.incremental import market_ids, process_new_event_sync
+from core.incremental import market_ids, pending_key, process_new_event_sync
 from core.markets import is_supported_version
 from core.paths import GAMMA_API_BASE_URL
 from core.state import load_state
@@ -100,10 +100,23 @@ def process_event_markets(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _load_seen_events() -> dict[str, set[str]]:
-    """Active groups' market IDs, keyed by event (group) ID."""
+    """Finished active groups' market IDs, keyed by event (group) ID.
+
+    Groups without cached implications or with unfinished incremental
+    processing are left out, so the next poll retries them.
+    """
     state = load_state()
     try:
-        return {g["group_id"]: market_ids(g) for g in state.get_active_groups()}
+        groups = state.get_active_groups()
+        unfinished = state.get_group_ids_without_implications(
+            [g["group_id"] for g in groups]
+        )
+        return {
+            g["group_id"]: market_ids(g)
+            for g in groups
+            if g["group_id"] not in unfinished
+            and state.get_metadata(pending_key(g["group_id"])) is None
+        }
     finally:
         state.close()
 
@@ -116,7 +129,9 @@ def find_candidate_events(
     Returns (event_id, market IDs, processed event) per candidate. Market IDs
     are taken from the group the pipeline would build (placeholders and
     markets without prices or an order book dropped), so they compare
-    directly with the stored groups.
+    directly with the stored groups. A tracked event that can no longer form
+    a group comes back with no market IDs, so its portfolios get retired;
+    untracked ones are skipped.
     """
     candidates = []
     for event in events_raw:
@@ -126,11 +141,10 @@ def find_candidate_events(
         if not event_id:
             continue
         processed = process_event_markets(event)
-        # Only consider events with active markets
-        if not processed.get("markets"):
-            continue
         group = build_group_from_event(processed)
         if group is None:
+            if seen.get(event_id):
+                candidates.append((event_id, set(), processed))
             continue
         signature = {str(m.id) for m in group.markets}
         if seen.get(event_id) != signature:
@@ -350,11 +364,20 @@ class MarketPollingService:
             # Worker thread with its own event loop and DB connection
             result = await asyncio.to_thread(process_new_event_sync, event)
 
-            if result.get("skipped") and result.get("reason") == "unchanged":
-                return True  # already up to date: remember its markets
+            if result.get("skipped") and result.get("reason") in (
+                "unchanged",
+                "insufficient_markets",
+            ):
+                return True  # nothing to do: remember its markets
             if result.get("skipped"):
                 logger.info(f"Event {event_id} skipped: {result.get('reason')}")
                 # Don't mark as seen - might have markets later
+                return False
+            if result.get("validation_failed"):
+                logger.info(
+                    f"Event {event_id}: {result['validation_failed']} pair(s) "
+                    "without a verdict, retried next poll"
+                )
                 return False
             else:
                 logger.info(

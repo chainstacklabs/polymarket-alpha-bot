@@ -5,7 +5,7 @@ Processes new events as they're detected by polling, without running
 the full batch pipeline. Reuses existing step functions with minimal
 new code.
 
-Two cases handled:
+Three cases handled:
     Case A: Existing group whose market set changed
         - Save the group's current markets
         - Expand pairs touching this group (its own implication as target,
@@ -20,8 +20,16 @@ Two cases handled:
         - Validate uncached pairs
         - Merge into portfolios
 
-An event whose markets didn't change is skipped. If implication extraction
-fails nothing is cached, so the poller retries the event on its next poll.
+    Retired: A tracked event that can no longer form a group (every market
+    gone or without a book)
+        - Mark its group inactive and drop the portfolios on its markets
+
+An event whose markets didn't change is skipped, unless its last processing
+never finished: a pending marker is set before the group is saved and cleared
+after the export, so an interrupted run is redone on the next poll. If
+implication extraction fails nothing is cached, so the poller retries the
+event on its next poll. The same goes for pairs whose validation call
+failed: what did validate is merged, and the event is redone next poll.
 
 `process_new_event_sync` runs one event in a worker thread with its own event
 loop, so SQLite, JSON exports and expansion don't block price streaming on
@@ -71,6 +79,11 @@ def market_ids(group: dict | None) -> set[str]:
     return {str(m["id"]) for m in (group or {}).get("markets", [])}
 
 
+def pending_key(group_id: str) -> str:
+    """Metadata key set while a group's incremental processing is unfinished."""
+    return f"incremental_pending:{group_id}"
+
+
 def process_new_event_sync(event: dict) -> dict:
     """Run `process_new_event` to completion on a fresh event loop.
 
@@ -118,10 +131,7 @@ async def process_new_event(
         # Step 1: Build group from event
         group = build_group_from_event(event)
         if not group:
-            logger.warning(
-                f"Event {event.get('id')} has insufficient markets, skipping"
-            )
-            return {"skipped": True, "reason": "insufficient_markets"}
+            return _retire_group(str(event.get("id", "")), state)
 
         group_dict = asdict(group)
         group_id = group_dict["group_id"]
@@ -129,8 +139,14 @@ async def process_new_event(
         # Step 2: New (no implications yet) or existing with changed markets?
         stored = state.get_group(group_id)
         is_new_group = state.get_implication(group_id) is None
+        is_active = any(g["group_id"] == group_id for g in state.get_active_groups())
         dropped_market_ids = market_ids(stored) - market_ids(group_dict)
-        if not is_new_group and market_ids(stored) == market_ids(group_dict):
+        if (
+            not is_new_group
+            and is_active
+            and state.get_metadata(pending_key(group_id)) is None
+            and market_ids(stored) == market_ids(group_dict)
+        ):
             return {"skipped": True, "reason": "unchanged"}
 
         logger.info(
@@ -138,7 +154,9 @@ async def process_new_event(
             f"{'NEW GROUP (Case B)' if is_new_group else 'CHANGED MARKETS (Case A)'}"
         )
 
-        # Step 3: Add/update group and markets in state (marked active)
+        # Step 3: Add/update group and markets in state (marked active). The
+        # marker keeps the shortcut above off until the export below is done.
+        state.set_metadata(pending_key(group_id), "1")
         state.add_groups([group_dict])
         markets = extract_markets_from_groups([group_dict])
         state.add_markets(markets)
@@ -164,6 +182,10 @@ async def process_new_event(
         result = await _expand_validate_merge(
             group_dict, active_groups, state, dropped_market_ids
         )
+        # Pairs whose validation call failed stay uncached: keep the marker
+        # so the next poll redoes the event instead of calling it unchanged
+        if not result.get("validation_failed"):
+            state.delete_metadata(pending_key(group_id))
         result["case"] = "B" if is_new_group else "A"
 
         # Add timing
@@ -186,6 +208,32 @@ async def process_new_event(
             state.close()
 
 
+def _retire_group(group_id: str, state: PipelineState) -> dict:
+    """An event that can't form a group: drop its active group's portfolios.
+
+    Never-tracked (or already inactive) events are just skipped.
+    """
+    active_groups = state.get_active_groups()
+    stored = next((g for g in active_groups if g["group_id"] == group_id), None)
+    if stored is None:
+        logger.warning(f"Event {group_id} has insufficient markets, skipping")
+        return {"skipped": True, "reason": "insufficient_markets"}
+
+    logger.info(f"Event {group_id} can no longer form a group, retiring it")
+    active_groups = [g for g in active_groups if g["group_id"] != group_id]
+    state.set_active_groups([g["group_id"] for g in active_groups])
+    portfolios, summary = merge_and_save_portfolios(
+        [], state, dropped_market_ids=market_ids(stored)
+    )
+    export_live_data(state, active_groups, portfolios)
+    state.delete_metadata(pending_key(group_id))
+    return {
+        "case": "retired",
+        "group_id": group_id,
+        "portfolios": summary.get("total_portfolios", len(portfolios)),
+    }
+
+
 async def _expand_validate_merge(
     group: dict,
     active_groups: list[dict],
@@ -201,12 +249,16 @@ async def _expand_validate_merge(
     )
 
     validated_pairs: list[dict] = []
+    validation_failed = 0
     if candidate_pairs:
         logger.info(f"Generated {len(candidate_pairs)} candidate pairs")
-        validated_pairs, _ = await validate_pairs(
+        validated_pairs, validation_summary = await validate_pairs(
             candidate_pairs=candidate_pairs,
             state=state,
             llm_model=VALIDATION_LLM_MODEL,
+        )
+        validation_failed = validation_summary.get("rejection_reasons", {}).get(
+            "llm_failed", 0
         )
 
     # Existing portfolios whose verdict isn't current and valid are dropped
@@ -232,6 +284,8 @@ async def _expand_validate_merge(
         "new_pairs": len(candidate_pairs),
         "validated_pairs": len(validated_pairs),
         "portfolios": portfolio_summary.get("total_portfolios", len(portfolios)),
+        # Pairs sent to the LLM without a verdict back (retried next poll)
+        "validation_failed": validation_failed,
     }
 
 

@@ -6,11 +6,13 @@ Token IDs are required for subscribing to the CLOB WebSocket.
 
 Markets are fetched in batches of 50 from /markets/keyset (bounded
 concurrency), which also leaves closed markets out, so dead books are never
-subscribed.
+subscribed. A batch that fails keeps its markets' current subscriptions and
+is retried soon; open markets not accepting orders are rechecked now and then.
 """
 
 import asyncio
 import json
+import time
 
 import httpx
 from loguru import logger
@@ -26,6 +28,8 @@ REQUEST_TIMEOUT = 10.0
 TOP_PORTFOLIOS = 200  # Markets of the best-ranked portfolios get live prices
 KEYSET_BATCH = 50  # /markets/keyset ids per request (keeps URLs short)
 MAX_CONCURRENT_FETCHES = 8
+FAILED_BATCH_RETRY_SECONDS = 30  # Refetch after a batch exhausted its retries
+UNTRADEABLE_RECHECK_SECONDS = 300  # Recheck open markets not accepting orders
 
 
 def _is_tradeable(market: dict) -> bool:
@@ -35,6 +39,14 @@ def _is_tradeable(market: dict) -> bool:
         and market.get("closed") is not True
         and market.get("acceptingOrders") is not False
     )
+
+
+def _mtime(path) -> float | None:
+    """A file's modification time, or None if it doesn't exist."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
 
 
 def _event_id(market: dict, fallback: str | None) -> str:
@@ -68,9 +80,16 @@ class TokenResolver:
         # Market ID → [yes_token_id, no_token_id]
         self._market_to_tokens: dict[str, list[str]] = {}
 
-        # File modification times for change detection
+        # File modification times seen at the last load (None = absent)
         self._portfolios_mtime: float | None = None
         self._positions_mtime: float | None = None
+        # Both files were read fine at the last refresh and named no market
+        self._sources_empty = False
+
+        # Set by the last fetch: refetch on a timer, not only on file changes
+        self._fetched_at = 0.0
+        self._has_failed_batches = False
+        self._has_paused_markets = False
 
         self._running = False
 
@@ -116,47 +135,66 @@ class TokenResolver:
 
     def should_refresh(self) -> bool:
         """Check if token mapping needs refresh (portfolios/positions changed)."""
-        # First load or no tokens
-        if not self._token_map:
+        # First load or no tokens (unless the sources really are empty)
+        if not self._token_map and not self._sources_empty:
             return True
 
+        age = time.monotonic() - self._fetched_at
+        if self._has_failed_batches and age >= FAILED_BATCH_RETRY_SECONDS:
+            return True
+        if self._has_paused_markets and age >= UNTRADEABLE_RECHECK_SECONDS:
+            return True
+
+        # Created, modified or deleted since the last load
         for path, seen in (
             (LIVE_DIR / "portfolios.json", self._portfolios_mtime),
             (LIVE_DIR / "positions.json", self._positions_mtime),
         ):
-            try:
-                if path.exists() and (seen is None or path.stat().st_mtime > seen):
-                    logger.debug(f"{path.name} modified, refresh needed")
-                    return True
-            except OSError:
-                pass
+            if _mtime(path) != seen:
+                logger.debug(f"{path.name} changed, refresh needed")
+                return True
 
         return False
 
     async def refresh(self) -> None:
         """Reload market IDs and refetch token mapping from Gamma API."""
-        market_events = await self._load_market_ids_from_portfolios()
-        for market_id in self._load_market_ids_from_positions():
+        portfolio_events = await self._load_market_ids_from_portfolios()
+        position_ids = self._load_market_ids_from_positions()
+        if (portfolio_events is None or position_ids is None) and self._token_map:
+            logger.warning("Keeping the current subscriptions: a source failed to load")
+            return
+        market_events = dict(portfolio_events or {})
+        for market_id in position_ids or set():
             market_events.setdefault(market_id, None)
 
+        self._sources_empty = (
+            not market_events
+            and portfolio_events is not None
+            and position_ids is not None
+        )
         if not market_events:
             logger.warning("No market IDs found in portfolios.json or positions")
+            if self._sources_empty:
+                # Nothing left to price: let the aggregator unsubscribe
+                self._token_map = {}
+                self._market_to_tokens = {}
             return
 
         await self._fetch_token_map(market_events)
 
-    async def _load_market_ids_from_portfolios(self) -> dict[str, str | None]:
-        """Market IDs of the top portfolios -> their event (group) ID."""
+    async def _load_market_ids_from_portfolios(self) -> dict[str, str | None] | None:
+        """Market IDs of the top portfolios -> their event (group) ID.
+
+        None if the file exists but can't be read.
+        """
         portfolios_path = LIVE_DIR / "portfolios.json"
+        self._portfolios_mtime = _mtime(portfolios_path)
 
         if not portfolios_path.exists():
             logger.warning(f"portfolios.json not found at {portfolios_path}")
             return {}
 
         try:
-            # Cache file mtime
-            self._portfolios_mtime = portfolios_path.stat().st_mtime
-
             data = json.loads(portfolios_path.read_text())
             portfolios = data.get("portfolios", []) if isinstance(data, dict) else data
 
@@ -174,14 +212,16 @@ class TokenResolver:
 
         except (json.JSONDecodeError, OSError) as e:
             logger.error(f"Error loading portfolios.json: {e}")
-            return {}
+            return None
 
-    def _load_market_ids_from_positions(self) -> set[str]:
-        """Markets of recorded positions (read-only), so they stay priced."""
+    def _load_market_ids_from_positions(self) -> set[str] | None:
+        """Markets of recorded positions (read-only), so they stay priced.
+
+        None if they can't be read.
+        """
         positions_path = LIVE_DIR / "positions.json"
+        self._positions_mtime = _mtime(positions_path)
         try:
-            if positions_path.exists():
-                self._positions_mtime = positions_path.stat().st_mtime
             # Imported here: core.positions imports the price service, which
             # imports this module.
             from core.positions.storage import PositionStorage
@@ -189,7 +229,7 @@ class TokenResolver:
             entries = PositionStorage(positions_path).load_all()
         except Exception as e:
             logger.warning(f"Could not read positions for price subscription: {e}")
-            return set()
+            return None
         ids = set()
         for entry in entries:
             for side in ("target", "cover"):
@@ -199,10 +239,11 @@ class TokenResolver:
 
     async def _fetch_markets(
         self, client: httpx.AsyncClient, batch: list[str]
-    ) -> list[dict]:
+    ) -> list[dict] | None:
         """One /markets/keyset call for up to KEYSET_BATCH market IDs.
 
-        Gamma's keyset endpoint leaves closed markets out by default.
+        Gamma's keyset endpoint leaves closed markets out by default. None
+        if the call failed (unlike an empty answer).
         """
         try:
             payload = await fetch_json_with_retry(
@@ -217,7 +258,7 @@ class TokenResolver:
             PermanentError,
         ) as e:
             logger.warning(f"Error fetching markets {batch[:3]}...: {e}")
-            return []
+            return None
         if isinstance(payload, dict):
             return payload.get("markets", []) or []
         return payload if isinstance(payload, list) else []
@@ -233,19 +274,21 @@ class TokenResolver:
 
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
 
-            async def fetch(batch: list[str]) -> list[dict]:
+            async def fetch(batch: list[str]) -> list[dict] | None:
                 async with semaphore:
                     return await self._fetch_markets(client, batch)
 
             results = await asyncio.gather(*(fetch(b) for b in batches))
 
         skipped_closed = 0
-        for market in (m for batch in results for m in batch):
+        paused = 0
+        for market in (m for batch in results for m in batch or []):
             market_id = str(market.get("id", ""))
             if market_id not in market_events:
                 continue
             if not _is_tradeable(market):
                 skipped_closed += 1
+                paused += market.get("closed") is not True
                 continue
 
             # v1 clobTokenIds / v2 positionIds, chosen by version; the
@@ -288,9 +331,25 @@ class TokenResolver:
 
             new_market_to_tokens[market_id] = [yes_token, no_token]
 
+        # A failed batch keeps its markets' current subscriptions until a
+        # retry gets an answer
+        failed_ids = [
+            mid for batch, got in zip(batches, results) if got is None for mid in batch
+        ]
+        for market_id in failed_ids:
+            tokens = self._market_to_tokens.get(market_id)
+            if tokens and market_id not in new_market_to_tokens:
+                new_market_to_tokens[market_id] = tokens
+                for token in tokens:
+                    if token in self._token_map:
+                        new_token_map[token] = self._token_map[token]
+
         # Update maps
         self._token_map = new_token_map
         self._market_to_tokens = new_market_to_tokens
+        self._fetched_at = time.monotonic()
+        self._has_failed_batches = bool(failed_ids)
+        self._has_paused_markets = paused > 0
 
         missing = len(market_events) - len(new_market_to_tokens) - skipped_closed
         logger.info(

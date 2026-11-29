@@ -25,8 +25,10 @@ HOW IT WORKS
        empty book on both sides dropped, as in build_group_from_event)
     5. New = event ID not seen; changed = its market IDs differ from what was
        seen. The first poll only fills the seen map (production loads it
-       from the active groups in state). Production marks an event seen only
-       after it was processed; this demo marks it right away
+       from the finished active groups in state). Production marks an event
+       seen only after it was processed; this demo marks it right away. A
+       seen event that can no longer form a group is reported with no
+       markets (production retires its portfolios)
 
 INPUT
     https://gamma-api.polymarket.com (public, no auth)
@@ -167,17 +169,19 @@ def find_candidate_events(
     events_raw: list[dict], seen: dict[str, set[str]]
 ) -> list[tuple[str, set[str], dict]]:
     """Active events that are new or whose grouped market IDs changed:
-    (event_id, market IDs, processed event)."""
+    (event_id, market IDs, processed event). A seen event that can no longer
+    form a group comes back with no market IDs (production retires its
+    portfolios); unseen ones are skipped."""
     candidates = []
     for event in filter(is_active, events_raw):
         event_id = str(event.get("id", ""))
         if not event_id:
             continue
         processed = process_event_markets(event)
-        if not processed["markets"]:
-            continue
         signature = grouped_market_ids(processed)
         if signature is None:
+            if seen.get(event_id):
+                candidates.append((event_id, set(), processed))
             continue
         if seen.get(event_id) != signature:
             candidates.append((event_id, signature, processed))

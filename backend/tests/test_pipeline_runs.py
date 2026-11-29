@@ -15,12 +15,16 @@ import pytest
 
 from core import runner
 from core.http_retry import PermanentError
-from core.portfolio_metrics import classify_tier, compute_metrics
+from core.portfolio_metrics import classify_tier, compute_metrics, min_liquidity
 from core.state import PipelineState, export_live_data
 from core.steps import fetch, implications, validate
 from core.steps.expand import expand_all_to_pairs, expand_to_pairs
 from core.steps.groups import build_group_from_event
-from core.steps.portfolios import build_portfolios, merge_and_save_portfolios
+from core.steps.portfolios import (
+    build_portfolios,
+    compute_summary,
+    merge_and_save_portfolios,
+)
 
 FEES = {"exponent": 1, "rate": 0.05, "takerOnly": True, "rebateRate": 0.25}
 
@@ -80,11 +84,17 @@ def test_group_markets_carry_asks_fees_and_drop_unpriced():
     assert by_id["m4"].feesEnabled is False and by_id["m4"].feeSchedule is None
 
 
-def test_unknown_tag_is_skipped_not_fatal(monkeypatch):
+def _tag_fetch(status):
     async def fake_fetch(client, endpoint, params=None):
         if endpoint == "/tags/slug/nope":
-            raise PermanentError("404")
+            raise PermanentError(f"HTTP {status}", status=status)
         return {"id": "2", "label": "Politics"}
+
+    return fake_fetch
+
+
+def test_unknown_tag_is_skipped_not_fatal(monkeypatch):
+    fake_fetch = _tag_fetch(404)
 
     async def fake_pages(client, endpoint, base_params):
         return [_event("e1", "Event", [_market("m1", "A?")])]
@@ -97,6 +107,16 @@ def test_unknown_tag_is_skipped_not_fatal(monkeypatch):
     monkeypatch.setattr(fetch, "enrich_fees", no_enrich)
     events = asyncio.run(fetch.fetch_events(tag_slugs="nope,politics"))
     assert [e["id"] for e in events] == ["e1"]
+
+
+def test_other_tag_errors_abort_the_fetch(monkeypatch):
+    async def no_pages(client, endpoint, base_params):
+        return []
+
+    monkeypatch.setattr(fetch, "fetch_json_with_retry", _tag_fetch(403))
+    monkeypatch.setattr(fetch, "fetch_all_pages", no_pages)
+    with pytest.raises(PermanentError):
+        asyncio.run(fetch.fetch_events(tag_slugs="politics,nope"))
 
 
 # ── metrics ──────────────────────────────────────────────────────────────
@@ -113,6 +133,29 @@ def test_metrics_definitions():
     assert m["profit"] == pytest.approx(1 - 0.95 - fee, abs=1e-4)
     assert m["net_return"] == pytest.approx(m["expected_profit"] / 0.95, abs=1e-4)
     assert m["tier"] == 1  # ~3.2% net of fees, $5,000 liquidity
+
+
+@pytest.mark.parametrize("rate", ["NaN", "inf"])
+def test_non_finite_fee_gives_no_metrics(rate):
+    fee_market = {"feesEnabled": True, "feeSchedule": {"exponent": 1, "rate": rate}}
+    assert compute_metrics(0.6, 0.35, 0.98, fee_market, {}, 5000) is None
+
+
+def test_unknown_leg_liquidity_gives_the_lowest_tier():
+    assert min_liquidity(5000, None) is None
+    assert min_liquidity(None, None) is None
+    assert min_liquidity(5000, 300) == 300
+    assert compute_metrics(0.6, 0.35, 0.98, {}, {}, min_liquidity(5000, None))["tier"] == 3
+
+
+def test_summary_reports_the_best_return_across_tiers():
+    rows = [
+        {"tier": 1, "net_return": 0.035, "expected_profit": 0.03, "total_cost": 0.9,
+         "target_position": "YES"},
+        {"tier": 3, "net_return": 0.10, "expected_profit": 0.05, "total_cost": 0.5,
+         "target_position": "YES"},
+    ]
+    assert compute_summary(rows)["best_net_return"] == 0.10
 
 
 def test_missing_or_invalid_ask_gives_no_metrics():

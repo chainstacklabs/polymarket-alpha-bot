@@ -205,10 +205,13 @@ async def fetch_events(
 
         for tag_slug in tags:
             # Get tag ID. Gamma answers an unknown slug with 404: skip that
-            # tag instead of aborting the fetch for the others.
+            # tag instead of aborting the fetch for the others. Any other
+            # error aborts, so a partial fetch never retires groups.
             try:
                 tag = await fetch_json_with_retry(client, f"/tags/slug/{tag_slug}")
             except PermanentError as e:
+                if e.status != 404:
+                    raise
                 logger.warning(f"Tag '{tag_slug}' not found ({e}), skipping")
                 continue
             if not tag:

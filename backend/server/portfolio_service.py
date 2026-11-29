@@ -14,6 +14,7 @@ from loguru import logger
 
 from core.paths import LIVE_DIR
 from core.portfolio_metrics import compute_metrics, portfolio_sort_key, valid_price
+from server.price_aggregation import PRICE_STALE_SECONDS
 
 # =============================================================================
 # CONFIGURATION
@@ -27,8 +28,20 @@ RELOAD_INTERVAL_SECONDS = 60  # Reload portfolios.json periodically
 
 
 def live_ask(market_data: dict | None, position: str) -> float | None:
-    """Live buy price for one leg, or None if unknown, stale or no ask."""
+    """Live buy price for one leg, or None if unknown, stale or no ask.
+
+    A cached quote replayed after a reload is also stale once its
+    `updated_at` is older than PRICE_STALE_SECONDS (its `stale` flag was
+    computed when it arrived).
+    """
     if not market_data or market_data.get("stale"):
+        return None
+    updated = market_data.get("updated_at")
+    if (
+        isinstance(updated, datetime)
+        and (datetime.now(timezone.utc) - updated).total_seconds()
+        > PRICE_STALE_SECONDS
+    ):
         return None
     return valid_price(market_data.get("yes_ask" if position == "YES" else "no_ask"))
 
@@ -152,7 +165,7 @@ class PortfolioService:
                 portfolios = []
 
             self._portfolios = portfolios
-            self._version = hashlib.sha1(raw).hexdigest()
+            self._version = hashlib.sha256(raw).hexdigest()
             self._apply_latest_prices()
             self._last_load = datetime.now(timezone.utc)
             self._loaded = True
@@ -249,6 +262,9 @@ class PortfolioService:
         # the count is unchanged or another caller did the reload.
         if self._loaded and self._version != self._sent_version:
             self._sent_version = self._version
+            # The file may have been loaded by get_summary() before these
+            # quotes came in: apply them so the reload isn't behind
+            self._apply_latest_prices()
             logger.info("Portfolios changed on disk, triggering full reload")
             return PortfolioDelta(
                 full_reload=True,
