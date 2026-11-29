@@ -3,13 +3,17 @@ Buy a Position via Deposit Wallet (sigtype 3)
 =============================================
 
 Standalone demo of the production buy flow (backend/core/trading/executor.py):
-    1. Split pUSD into YES + NO (gasless relayer batch)
-    2. Sell the unwanted side with a FAK order and a price floor
-    3. Result: you hold the wanted side
+    1. Refuse before spending if the market is closed / inactive / not
+       accepting orders, AMOUNT is under its share minimum, or the order book
+       can't take AMOUNT unwanted shares
+    2. Split pUSD into YES + NO (gasless relayer batch)
+    3. Sell the unwanted side with a FAK order and a price floor on the
+       market's tick grid (a "delayed" order is polled for its fill)
+    4. Result: you hold the wanted side
 
-The deposit wallet must already hold pUSD (>= AMOUNT). Polymarket's minimums
-apply to the sale: the market's `orderMinSize` shares (usually 5) and $1.
-Without --yes it only prints the plan.
+The deposit wallet must already hold pUSD (>= AMOUNT). Polymarket's sell
+minimum is the market's `orderMinSize` in shares (usually 5); there is no
+dollar floor on sells. Without --yes it only prints the plan.
 
 USAGE (from the repo root):
     POLY_PK=0x.. POLY_RELAYER_API_KEY=.. POLY_RELAYER_ADDRESS=0x.. \
@@ -18,33 +22,45 @@ USAGE (from the repo root):
 """
 
 import json
-import math
 import os
 import sys
+import time
+from decimal import ROUND_DOWN, Decimal
 
 import httpx
 from polymarket import PublicClient, SecureClient
 from polymarket.auth import RelayerApiKey
 
 DEFAULT_MIN_SHARES = 5.0
-SLIPPAGE = 0.10  # sell no lower than 10% under what the order book pays
+SLIPPAGE = Decimal("0.10")  # sell no lower than 10% under what the order book pays
+DELAYED_FILL_TIMEOUT_S = 15.0
 
 
-def sell_floor(price: float) -> float:
-    """Worst accepted price: SLIPPAGE under `price`, rounded down to a tick so
-    it never sits above the book price. Sub-cent bids exist only on
-    0.001-tick books, so those use the 0.001 grid."""
-    tick = 0.01 if price >= 0.01 else 0.001
-    # round() first so float noise (0.63 / 0.01 = 62.999999) doesn't drop a tick
-    ticks = math.floor(round(price * (1 - SLIPPAGE) / tick, 6))
-    return round(max(ticks, 1) * tick, 4)
+def base_units(amount: float) -> int:
+    """6-decimal base units, floored via the decimal string: int(8.2 * 1e6)
+    is 8199999, which mints less than the 8.20 shares the sell would ask."""
+    return int((Decimal(str(amount)) * 1_000_000).to_integral_value(rounding=ROUND_DOWN))
 
 
-def book_price(token_id: str, shares: float, fallback: float) -> float:
-    """Worst price the order book pays for `shares` now (mid as fallback).
+def floor_shares(amount: float) -> float:
+    """Orders carry 2-decimal sizes (the SDK floors to that)."""
+    return float(Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_DOWN))
 
-    On wide books the mid sits far above the best bid, and a floor under the
-    mid matches nothing.
+
+def sell_floor(price: float, tick_size: float) -> float:
+    """Worst accepted price: SLIPPAGE under `price`, floored to the market's
+    tick grid so it never sits above the book price, within [tick, 1 - tick]."""
+    tick = Decimal(str(tick_size))
+    ticks = int((Decimal(str(price)) * (1 - SLIPPAGE) / tick).to_integral_value(rounding=ROUND_DOWN))
+    return float(min(max(ticks, 1), int((1 - tick) / tick)) * tick)
+
+
+def book_price(token_id: str, shares: float) -> float | None:
+    """Worst price the order book pays for `shares` now, or None.
+
+    FOK: a book too thin for all `shares` raises. On wide books the mid sits
+    far above the best bid, and a floor under the mid matches nothing, so a
+    failed estimate stops the buy instead of falling back to the mid.
     """
     try:
         with PublicClient() as c:
@@ -54,14 +70,36 @@ def book_price(token_id: str, shares: float, fallback: float) -> float:
                 )
             )
     except Exception:
-        return fallback
-    return price if price > 0 else fallback
+        return None
+    return price if price > 0 else None
+
+
+def await_delayed_fill(client, order_id: str) -> tuple[float, float, str] | None:
+    """Poll a "delayed" order (no fill amounts yet) until it settles:
+    (shares, pUSD at the order's floor price, status), or None if still open."""
+    deadline = time.monotonic() + DELAYED_FILL_TIMEOUT_S
+    while True:
+        try:
+            order = client.get_order(order_id=order_id)  # 404 until visible
+        except Exception:
+            order = None
+        if order is not None:
+            status = str(order.status).upper().removeprefix("ORDER_STATUS_")
+            if status not in ("LIVE", "DELAYED"):
+                shares = float(order.size_matched)
+                return shares, shares * float(order.price), status.lower()
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(1.5)
 
 
 def main() -> None:
     market_id = os.environ["MARKET_ID"]
     side = os.environ.get("SIDE", "YES").upper()
-    amount = float(os.environ.get("AMOUNT", "5"))
+    if side not in ("YES", "NO"):
+        raise SystemExit("SIDE must be YES or NO")
+    units = base_units(float(os.environ.get("AMOUNT", "5")))
+    amount = units / 1_000_000
     execute = "--yes" in sys.argv
 
     m = httpx.get(f"https://gamma-api.polymarket.com/markets/{market_id}", timeout=30).json()
@@ -73,49 +111,62 @@ def main() -> None:
         tokens = json.loads(m["clobTokenIds"])
     else:
         raise SystemExit(f"Market {market_id}: unsupported protocol {m.get('version')!r}")
+    if m.get("closed") or not m.get("active", True) or not m.get("acceptingOrders", True):
+        raise SystemExit(f"Market {market_id} is closed, inactive or not accepting orders")
     prices = json.loads(m["outcomePrices"])
     yes, no = tokens[0], tokens[1]
     unwanted = no if side == "YES" else yes
-    unwanted_price = float(prices[1] if side == "YES" else prices[0])
     min_shares = float(m.get("orderMinSize") or DEFAULT_MIN_SHARES)
+    tick = float(m.get("orderPriceMinTickSize") or 0.01)
     # A split of $N mints N shares of each side; sell the unwanted N.
     # Polymarket's minimum is in shares (no dollar floor on sells).
-    sell = amount >= min_shares
-    floor = sell_floor(book_price(unwanted, amount, unwanted_price))
+    shares = floor_shares(amount)
+    if shares < min_shares:
+        raise SystemExit(f"AMOUNT must be at least {min_shares:g}: the market sells at least {min_shares:g} shares")
+    book = book_price(unwanted, shares)
+    if book is None:
+        raise SystemExit(f"The order book can't take {shares:g} unwanted shares now; nothing was bought")
+    floor = sell_floor(book, tick)
     print(f"market:  {m.get('question')} ({m.get('version')})")
     print(f"split:   ${amount:g} pUSD -> {amount:g} YES + {amount:g} NO")
-    if sell:
-        print(f"sell:    {amount:g} {'NO' if side == 'YES' else 'YES'} at >= {floor} (mid {unwanted_price})")
-    else:
-        print(f"sell:    skipped (below {min_shares:g} shares); you keep both sides")
+    print(f"sell:    {shares:g} {'NO' if side == 'YES' else 'YES'} at >= {floor} (book {book}, mid {prices[1] if side == 'YES' else prices[0]})")
     if not execute:
         print("\nPreview only. Re-run with --yes to spend.")
         return
 
-    client = SecureClient.create(
+    with SecureClient.create(
         private_key=os.environ["POLY_PK"],
         api_key=RelayerApiKey(
             key=os.environ["POLY_RELAYER_API_KEY"],
             address=os.environ["POLY_RELAYER_ADDRESS"],
         ),
-    )
-    print(f"\ndeposit wallet: {client.wallet}")
+    ) as client:
+        print(f"\ndeposit wallet: {client.wallet}")
 
-    handle = client.split_position(condition_id=m["conditionId"], amount=int(amount * 1e6))
-    print(f"split tx: {handle.wait().transaction_hash}")
+        handle = client.split_position(condition_id=m["conditionId"], amount=units)
+        print(f"split tx: {handle.wait().transaction_hash}")
 
-    if sell:
         resp = client.place_market_order(
-            asset_id=unwanted, side="SELL", shares=amount, min_price=floor, order_type="FAK"
+            asset_id=unwanted, side="SELL", shares=shares, min_price=floor, order_type="FAK"
         )
-        if getattr(resp, "ok", False):
-            # For a SELL: making_amount = shares sold, taking_amount = pUSD received
-            print(
-                f"sold {float(resp.making_amount):g} of {amount:g} for "
-                f"${float(resp.taking_amount):.2f} before taker fees (order {resp.order_id})"
-            )
-        else:
+        if not getattr(resp, "ok", False):
             print(f"sell rejected: {getattr(resp, 'message', resp)} (you hold both sides)")
+        else:
+            # For a SELL: making_amount = shares sold, taking_amount = pUSD received
+            sold, got = float(resp.making_amount), float(resp.taking_amount)
+            if sold <= 0:
+                fill = await_delayed_fill(client, resp.order_id)
+                if fill is None:
+                    print(f"sell {resp.order_id} accepted ({resp.status}), fill not known yet")
+                    sold = -1.0
+                else:
+                    sold, got, status = fill
+                    print(f"delayed order settled {status}; pUSD below is at the order's floor price")
+            if sold >= 0:
+                print(
+                    f"sold {sold:g} of {shares:g} for "
+                    f"${got:.2f} before taker fees (order {resp.order_id})"
+                )
 
     print(f"done: holding {side}")
 

@@ -21,7 +21,8 @@ def get_secure_client(wallet: WalletManager) -> Optional[object]:
     Returns None if the wallet is locked, has no relayer credentials, or the
     SDK fails to authenticate. The returned client acts for the signer's
     deposit wallet (sigtype 3) — SecureClient.create defaults ``wallet`` to the
-    signer's derived deposit-wallet address.
+    signer's derived deposit-wallet address. Close it with `close_client`
+    when done: each client holds open HTTP connections.
     """
     try:
         from polymarket import SecureClient
@@ -50,3 +51,14 @@ def get_secure_client(wallet: WalletManager) -> Optional[object]:
     except Exception as e:
         logger.error(f"SecureClient init error: {e}")
         return None
+
+
+def close_client(client: Optional[object]) -> None:
+    """Close a client from `get_secure_client` (its HTTP connections). Never raises."""
+    close = getattr(client, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except Exception as e:
+        logger.warning(f"SecureClient close failed: {e}")

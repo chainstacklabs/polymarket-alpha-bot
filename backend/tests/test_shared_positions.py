@@ -71,13 +71,13 @@ def test_claims_tracked_and_estimated():
 
 
 def test_buy_records_shares_per_leg():
-    leg = MagicMock(split_tx="0xs", clob_filled_size=7.5)
-    assert _leg_shares("target", leg, 10.0) == {
+    leg = MagicMock(split_tx="0xs", clob_filled_size=7.5, amount=10.0)
+    assert _leg_shares("target", leg) == {
         "target_wanted_shares": 10.0,
         "target_unwanted_shares": 2.5,
     }
-    failed = MagicMock(split_tx=None, clob_filled_size=0.0)
-    assert _leg_shares("cover", failed, 10.0) == {
+    failed = MagicMock(split_tx=None, clob_filled_size=0.0, amount=10.0)
+    assert _leg_shares("cover", failed) == {
         "cover_wanted_shares": 0.0,
         "cover_unwanted_shares": 0.0,
     }
@@ -126,7 +126,6 @@ def _service(tmp_path) -> PositionService:
     storage.add(_entry("a", 10.0))
     storage.add(_entry("b", 30.0))
     svc = PositionService(storage=storage, wallet=MagicMock())
-    svc._backfill_ctf_ids = lambda entries: None
     svc._bulk_fetch_fee_stubs = lambda ids: None
     svc._get_current_price = lambda market_id, position: None
     svc.leg_payout_rates = lambda entry, side: None  # markets unresolved

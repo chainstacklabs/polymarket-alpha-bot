@@ -162,7 +162,104 @@ def test_sell_floor_never_above_the_book_price():
     # The floor comes from real bids now. Bids under a cent exist only on
     # 0.001-tick books, where a 0.01 floor would never fill.
     assert compute_sell_price(0.70, 10) == 0.63
-    assert compute_sell_price(0.005, 10) == 0.004
-    assert compute_sell_price(0.0005, 10) == 0.001  # lowest tick
+    assert compute_sell_price(0.005, 10, tick_size=0.001) == 0.004
+    assert compute_sell_price(0.0005, 10, tick_size=0.001) == 0.001  # lowest tick
     # Rounded down, not to the nearest cent: 0.029 * 0.9 = 0.0261 -> 0.02.
     assert compute_sell_price(0.029, 10) == 0.02
+    assert compute_sell_price(0.029, 10, tick_size=0.001) == 0.026
+
+
+def test_sell_floor_stays_on_the_markets_tick_grid():
+    # A sub-cent fallback price on a 0.01-tick market used to land on the
+    # 0.001 grid (0.004), which the SDK rejects. The lowest valid is 0.01.
+    assert compute_sell_price(0.005, 10, tick_size=0.01) == 0.01
+    assert compute_sell_price(0.55, 10, tick_size=0.1) == 0.4
+    # Never above 1 - tick, never below tick
+    assert compute_sell_price(0.9999, 10, tick_size=0.1) == 0.8
+    assert compute_sell_price(0.01, 50, tick_size=0.1) == 0.1
+
+
+# ── "delayed" orders: accepted without fill amounts ─────────────────────
+
+
+def _delayed() -> MagicMock:
+    r = _accepted("0xdelayed", 0, 0)
+    r.status = "delayed"
+    return r
+
+
+def _order(status: str, matched: str, price: str = "0.45") -> MagicMock:
+    o = MagicMock()
+    o.status = status
+    o.size_matched = Decimal(matched)
+    o.price = Decimal(price)
+    return o
+
+
+def _no_wait(monkeypatch, timeout: float = 15.0):
+    import core.trading.clob as clob
+
+    monkeypatch.setattr(clob, "_sleep", lambda s: None)
+    monkeypatch.setattr(clob, "DELAYED_FILL_TIMEOUT_S", timeout)
+
+
+def test_delayed_order_is_polled_for_its_fill(monkeypatch):
+    from polymarket.errors import RequestRejectedError
+
+    _no_wait(monkeypatch)
+    client = _client()
+    client.place_market_order.return_value = _delayed()
+    client.get_order.side_effect = [
+        RequestRejectedError("Order 0xdelayed not found", status=404),
+        _order("DELAYED", "0"),
+        _order("MATCHED", "5"),
+    ]
+    r = sell_via_clob(client, "tok", 5.0, 0.5, tick_size=0.01)
+    assert client.get_order.call_args.kwargs == {"order_id": "0xdelayed"}
+    assert r.filled == 5.0
+    assert r.proceeds == 2.25  # 5 x the order's 0.45 floor: a lower bound
+    assert r.pending is False and r.error is None
+    assert r.status == "matched"
+
+
+def test_delayed_order_still_open_is_pending_not_unfilled(monkeypatch):
+    _no_wait(monkeypatch, timeout=0.0)
+    client = _client()
+    client.place_market_order.return_value = _delayed()
+    client.get_order.return_value = _order("DELAYED", "0")
+    r = sell_via_clob(client, "tok", 5.0, 0.5, tick_size=0.01)
+    assert r.pending is True
+    assert r.order_id == "0xdelayed"
+    assert r.filled == 0.0
+    assert r.status == "delayed"
+    assert "isn't known yet" in r.error
+
+
+def test_delayed_order_that_ends_unmatched_is_unfilled(monkeypatch):
+    _no_wait(monkeypatch)
+    client = _client()
+    client.place_market_order.return_value = _delayed()
+    client.get_order.return_value = _order("ORDER_STATUS_CANCELED", "0")
+    r = sell_via_clob(client, "tok", 5.0, 0.5, tick_size=0.01)
+    assert r.pending is False
+    assert r.filled == 0.0
+    assert "without a fill" in r.error
+
+
+# ── tick grid ──────────────────────────────────────────────────────────
+
+
+def test_tick_size_read_from_the_order_book_when_not_given():
+    client = _client(book_price="0.005")
+    client.get_order_book.return_value.tick_size = Decimal("0.001")
+    client.place_market_order.return_value = _accepted()
+    sell_via_clob(client, "tok", 5.0, 0.005)
+    assert client.place_market_order.call_args.kwargs["min_price"] == 0.004
+
+
+def test_unreadable_book_tick_defaults_to_a_cent():
+    client = _client(book_price="0.005")
+    client.get_order_book.side_effect = RuntimeError("no book")
+    client.place_market_order.return_value = _accepted()
+    sell_via_clob(client, "tok", 5.0, 0.005)
+    assert client.place_market_order.call_args.kwargs["min_price"] == 0.01
