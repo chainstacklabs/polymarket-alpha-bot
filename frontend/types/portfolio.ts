@@ -44,6 +44,7 @@ export interface Portfolio {
   expected_profit: number
   net_return?: number // expected_profit / total_cost
   min_liquidity?: number // Gamma liquidity of the thinner leg, $
+  prices_live?: boolean // both legs at a fresh live ask (absent: not live)
 
   // Tier
   tier: number

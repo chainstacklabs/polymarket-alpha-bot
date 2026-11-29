@@ -29,6 +29,9 @@ interface FilterState {
 }
 
 /**
+ * Transport state only: whether quotes are fresh comes per portfolio
+ * (`prices_live`, set by the backend for both WebSocket and REST).
+ *
  * connected    - live data (WebSocket, or REST polling that is succeeding)
  * connecting   - first WebSocket attempt in progress
  * disconnected - WebSocket dropped, reconnecting; prices may be stale
@@ -120,7 +123,10 @@ export function usePortfolioPrices(
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
 
       const data = await res.json()
-      if (!mountedRef.current) return
+      // Once the WebSocket is open it owns the data: a poll that was still
+      // in flight would put older rows back
+      if (!mountedRef.current || wsRef.current?.readyState === WebSocket.OPEN)
+        return
       // API returns { data: { portfolios: [...] }, ... }
       const fetchedPortfolios = (data.data?.portfolios ||
         data.portfolios ||

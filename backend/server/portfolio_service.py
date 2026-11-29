@@ -46,6 +46,22 @@ def live_ask(market_data: dict | None, position: str) -> float | None:
     return valid_price(market_data.get("yes_ask" if position == "YES" else "no_ask"))
 
 
+def prices_live(portfolio: dict, market_prices: dict[str, dict]) -> bool:
+    """Both legs have a fresh live ask (False while a leg's feed is stale).
+
+    Sent with each portfolio as `prices_live`, so clients don't present
+    last-known prices as live while the price connection is down.
+    """
+    return all(
+        live_ask(
+            market_prices.get(portfolio.get(f"{side}_market_id")),
+            portfolio.get(f"{side}_position", "YES"),
+        )
+        is not None
+        for side in ("target", "cover")
+    )
+
+
 def reprice_portfolio(portfolio: dict, market_prices: dict[str, dict]) -> dict | None:
     """The portfolio re-priced at live asks, or None if nothing changed.
 
@@ -180,11 +196,12 @@ class PortfolioService:
 
     def _apply_latest_prices(self) -> None:
         """Re-price loaded portfolios at the latest live quotes, sort, index."""
-        if self._latest_prices:
-            for idx, portfolio in enumerate(self._portfolios):
-                updated = reprice_portfolio(portfolio, self._latest_prices)
-                if updated:
-                    self._portfolios[idx] = updated
+        for idx, portfolio in enumerate(self._portfolios):
+            updated = reprice_portfolio(portfolio, self._latest_prices) or portfolio
+            self._portfolios[idx] = {
+                **updated,
+                "prices_live": prices_live(portfolio, self._latest_prices),
+            }
         self._portfolios.sort(key=portfolio_sort_key)
         self._build_market_index()
         # Keep quotes only for markets still in a portfolio
@@ -282,12 +299,16 @@ class PortfolioService:
             if market_id in self._market_to_portfolios:
                 affected_indices.update(self._market_to_portfolios[market_id])
 
-        # Recalculate affected portfolios
+        # Recalculate affected portfolios. A leg going stale (or fresh again)
+        # changes no price but still has to reach clients via `prices_live`.
         for idx in affected_indices:
             portfolio = self._portfolios[idx]
             updated, tier_change = self._recalculate_portfolio(portfolio, market_prices)
-
+            live = prices_live(portfolio, self._latest_prices)
+            if updated is None and portfolio.get("prices_live") != live:
+                updated = dict(portfolio)
             if updated:
+                updated["prices_live"] = live
                 delta.changed.append(updated)
                 self._portfolios[idx] = updated
 

@@ -721,7 +721,7 @@ async def complete(client: httpx.AsyncClient, model: str, prompt: str) -> str:
 
 def is_explicit_verdict(entry: object) -> bool:
     """A reply entry with a pair_id and a boolean is_valid; a positive one
-    also needs a numeric viability_score. Anything else counts as no verdict
+    also needs a finite numeric viability_score. Anything else counts as no verdict
     (production caches nothing and retries the pair); an explicit negative is
     kept even without a score."""
     if not isinstance(entry, dict) or not entry.get("pair_id"):
@@ -730,8 +730,10 @@ def is_explicit_verdict(entry: object) -> bool:
         return False
     if entry["is_valid"]:
         try:
-            float(entry.get("viability_score"))  # type: ignore[arg-type]
+            score = float(entry.get("viability_score"))  # type: ignore[arg-type]
         except (TypeError, ValueError):
+            return False
+        if not math.isfinite(score):  # "Infinity" would pass any threshold
             return False
     return True
 

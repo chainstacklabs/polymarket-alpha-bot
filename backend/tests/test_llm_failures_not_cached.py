@@ -211,6 +211,8 @@ def test_failed_implication_is_not_cached(state, monkeypatch, failure):
         '{"implied_by": []}',
         '{"implied_by": [], "implies": "none"}',
         '{"implied_by": ["Election called"], "implies": []}',
+        '{"implied_by": [{}], "implies": []}',  # would match any group
+        '{"implied_by": [], "implies": [{"group_title": " "}]}',
     ],
 )
 @pytest.mark.parametrize("serial", [False, True])
@@ -350,16 +352,17 @@ def test_entries_without_an_explicit_verdict_are_retried(state, monkeypatch):
                         {"pair_id": "c", "is_valid": True},  # positive, no score
                         {"pair_id": "d", "is_valid": False},  # explicit negative
                         {"pair_id": "e", "is_valid": True, "viability_score": 0.9},
+                        {"pair_id": "f", "is_valid": True, "viability_score": "inf"},
                     ]
                 }
             )
 
     monkeypatch.setattr(validate, "get_llm_client", lambda model=None: Partial())
-    pairs = [_pair(p) for p in "abcde"]
+    pairs = [_pair(p) for p in "abcdef"]
     validated, summary = asyncio.run(validate.validate_pairs(pairs, state, "m"))
 
     assert [p["pair_id"] for p in validated] == ["e"]
-    assert summary["rejection_reasons"]["llm_failed"] == 3
-    for pair_id in "abc":
+    assert summary["rejection_reasons"]["llm_failed"] == 4
+    for pair_id in "abcf":
         assert state.get_validated_pair(pair_id) is None
     assert state.get_validated_pair("d")["is_valid"] is False

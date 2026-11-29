@@ -245,6 +245,9 @@ async def portfolio_websocket(websocket: WebSocket):
     # Register for price updates (if not already registered)
     # Note: We register once globally, the callback checks if clients exist
     if on_price_update not in price_aggregation._callbacks:
+        # No client was listening, so quotes and disconnects since the last
+        # one never reached the portfolio service: catch it up first
+        portfolio_service.update_prices(price_aggregation.get_market_prices())
         price_aggregation.register_callback(on_price_update)
 
     try:

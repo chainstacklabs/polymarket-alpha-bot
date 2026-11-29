@@ -99,11 +99,12 @@ def process_event_markets(event: dict[str, Any]) -> dict[str, Any]:
     return {**event, "markets": processed_markets}
 
 
-def _load_seen_events() -> dict[str, set[str]]:
+def _load_seen_events() -> dict[str, set[str] | None]:
     """Finished active groups' market IDs, keyed by event (group) ID.
 
     Groups without cached implications or with unfinished incremental
-    processing are left out, so the next poll retries them.
+    processing (active or not, e.g. an interrupted retirement) map to None:
+    tracked, but retried on every poll until processing finishes.
     """
     state = load_state()
     try:
@@ -111,18 +112,20 @@ def _load_seen_events() -> dict[str, set[str]]:
         unfinished = state.get_group_ids_without_implications(
             [g["group_id"] for g in groups]
         )
-        return {
-            g["group_id"]: market_ids(g)
+        seen: dict[str, set[str] | None] = {
+            g["group_id"]: None if g["group_id"] in unfinished else market_ids(g)
             for g in groups
-            if g["group_id"] not in unfinished
-            and state.get_metadata(pending_key(g["group_id"])) is None
         }
+        for g in state.get_all_groups():
+            if state.get_metadata(pending_key(g["group_id"])) is not None:
+                seen[g["group_id"]] = None
+        return seen
     finally:
         state.close()
 
 
 def find_candidate_events(
-    events_raw: list[dict[str, Any]], seen: dict[str, set[str]]
+    events_raw: list[dict[str, Any]], seen: dict[str, set[str] | None]
 ) -> list[tuple[str, set[str], dict[str, Any]]]:
     """Active events that are new or whose grouped market IDs changed.
 
@@ -131,7 +134,9 @@ def find_candidate_events(
     markets without prices or an order book dropped), so they compare
     directly with the stored groups. A tracked event that can no longer form
     a group comes back with no market IDs, so its portfolios get retired;
-    untracked ones are skipped.
+    untracked ones (and already retired ones, seen with no markets) are
+    skipped. A tracked event whose last processing failed (seen as None) is
+    always a candidate.
     """
     candidates = []
     for event in events_raw:
@@ -143,7 +148,7 @@ def find_candidate_events(
         processed = process_event_markets(event)
         group = build_group_from_event(processed)
         if group is None:
-            if seen.get(event_id):
+            if seen.get(event_id, set()) != set():
                 candidates.append((event_id, set(), processed))
             continue
         signature = {str(m.id) for m in group.markets}
@@ -179,7 +184,9 @@ class MarketPollingService:
     def __init__(self):
         self._task: asyncio.Task | None = None
         self._shutdown_event = asyncio.Event()
-        self._seen_events: dict[str, set[str]] = {}
+        # Event ID -> market IDs at its last successful processing; None
+        # while its last processing failed (retried on every poll)
+        self._seen_events: dict[str, set[str] | None] = {}
         self._tag_id: str | None = None
         self._consecutive_errors = 0
         self._stats = {
@@ -335,12 +342,16 @@ class MarketPollingService:
             logger.info(f"  ... and {len(candidate_events) - 3} more")
 
         # Process each new event immediately
-        # Only mark as seen after successful processing
+        # Only mark as seen after successful processing. A failure is retried
+        # on every poll, even if the event's markets change back to the set
+        # last processed: the stored group may already hold the newer set.
         for event_id, signature, event in candidate_events:
             success = await self._process_event(event)
             if success:
                 self._seen_events[event_id] = signature
                 self._stats["new_events_found"] += 1
+            else:
+                self._seen_events[event_id] = None
 
         # Memory leak prevention: cap the seen set size
         # Keep synced with database state periodically

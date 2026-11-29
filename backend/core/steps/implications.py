@@ -213,14 +213,20 @@ def match_title_to_group(
 
 
 def is_implication_reply(reply: object) -> TypeGuard[dict]:
-    """A complete reply: both relationship lists, each a list of objects.
+    """A complete reply: both relationship lists, each a list of objects
+    naming a group (an empty title would substring-match any group).
 
     Anything else (an error object, a missing or malformed list) is not
     cached, so the group is retried; two empty lists are a real answer.
     """
     return isinstance(reply, dict) and all(
         isinstance(reply.get(key), list)
-        and all(isinstance(item, dict) for item in reply[key])
+        and all(
+            isinstance(item, dict)
+            and isinstance(item.get("group_title"), str)
+            and item["group_title"].strip()
+            for item in reply[key]
+        )
         for key in ("implied_by", "implies")
     )
 

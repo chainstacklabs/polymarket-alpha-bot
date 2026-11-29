@@ -65,6 +65,8 @@ class SideExitResult:
     sold_unwanted: float = 0.0  # Unwanted tokens sold via CLOB
     recovered: float = 0.0  # pUSD recovered: merged pairs + sale proceeds
     error: Optional[str] = None
+    # A sell was accepted but its fill isn't known yet (booked when it settles)
+    pending: bool = False
 
 
 @dataclass
@@ -488,6 +490,7 @@ class PositionManager:
                 result.sold_wanted = sell.amount
                 result.recovered += sell.recovered_value
             else:
+                result.pending = result.pending or sell.pending
                 # Non-fatal: merge already recovered what it could
                 if result.error:
                     result.error += f"; Sell wanted failed: {sell.error}"
@@ -504,6 +507,7 @@ class PositionManager:
                 result.sold_unwanted = sell.amount
                 result.recovered += sell.recovered_value
             else:
+                result.pending = result.pending or sell.pending
                 if result.error:
                     result.error += f"; Sell unwanted failed: {sell.error}"
                 else:

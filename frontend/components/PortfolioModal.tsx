@@ -251,7 +251,12 @@ export function PortfolioModal({
         return
       }
       const data = await readJson(positionsRes.value)
-      const list = Array.isArray(data?.positions) ? data.positions : []
+      // An unreadable body is a failed check, not "no new position"
+      if (!Array.isArray(data?.positions)) {
+        setOutcomeCheck('failed')
+        return
+      }
+      const list = data.positions
       const since = buyStartedAtRef.current - ENTRY_TIME_SKEW_MS
       const found = list.some(
         (pos: { pair_id?: string; entry_time?: string }) =>

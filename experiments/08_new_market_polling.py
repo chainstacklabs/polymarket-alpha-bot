@@ -28,7 +28,9 @@ HOW IT WORKS
        from the finished active groups in state). Production marks an event
        seen only after it was processed; this demo marks it right away. A
        seen event that can no longer form a group is reported with no
-       markets (production retires its portfolios)
+       markets (production retires its portfolios). Production also keeps
+       an event whose processing failed (or never finished) as seen-None,
+       a candidate on every poll until it succeeds
 
 INPUT
     https://gamma-api.polymarket.com (public, no auth)
@@ -166,12 +168,14 @@ def grouped_market_ids(event: dict) -> set[str] | None:
 
 
 def find_candidate_events(
-    events_raw: list[dict], seen: dict[str, set[str]]
+    events_raw: list[dict], seen: dict[str, set[str] | None]
 ) -> list[tuple[str, set[str], dict]]:
     """Active events that are new or whose grouped market IDs changed:
     (event_id, market IDs, processed event). A seen event that can no longer
     form a group comes back with no market IDs (production retires its
-    portfolios); unseen ones are skipped."""
+    portfolios); unseen and already retired (seen with no markets) ones are
+    skipped. Seen-None (production: last processing failed) is always a
+    candidate."""
     candidates = []
     for event in filter(is_active, events_raw):
         event_id = str(event.get("id", ""))
@@ -180,7 +184,7 @@ def find_candidate_events(
         processed = process_event_markets(event)
         signature = grouped_market_ids(processed)
         if signature is None:
-            if seen.get(event_id):
+            if seen.get(event_id, set()) != set():
                 candidates.append((event_id, set(), processed))
             continue
         if seen.get(event_id) != signature:
@@ -203,7 +207,7 @@ async def poll(tag: str | None, interval: int, duration: int | None) -> list[dic
     if duration:
         loop.call_later(duration, stop.set)
 
-    seen: dict[str, set[str]] = {}
+    seen: dict[str, set[str] | None] = {}
     discovered: list[dict] = []
     polls = 0
     log.info(

@@ -362,7 +362,8 @@ def make_cover(
 
 
 def is_implication_reply(reply: object) -> TypeGuard[dict]:
-    """A complete reply: both relationship lists, each a list of objects.
+    """A complete reply: both relationship lists, each a list of objects
+    naming a group (an empty title would substring-match any group).
 
     Anything else (an error object, a missing or malformed list) counts as a
     failure (production caches nothing and retries the group); two empty
@@ -370,7 +371,12 @@ def is_implication_reply(reply: object) -> TypeGuard[dict]:
     """
     return isinstance(reply, dict) and all(
         isinstance(reply.get(key), list)
-        and all(isinstance(item, dict) for item in reply[key])
+        and all(
+            isinstance(item, dict)
+            and isinstance(item.get("group_title"), str)
+            and item["group_title"].strip()
+            for item in reply[key]
+        )
         for key in ("implied_by", "implies")
     )
 

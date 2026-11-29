@@ -192,6 +192,12 @@ export default function TerminalPage() {
     ? sortedPortfolios.findIndex((p) => p.pair_id === highlightedId)
     : -1
 
+  // Transport up and the shown quotes fresh: while the price feed is down
+  // every portfolio comes with prices_live false
+  const pricesLive =
+    connected &&
+    (portfolios.length === 0 || portfolios.some((p) => p.prices_live === true))
+
   const livePortfolio = useMemo(
     () =>
       openPortfolio
@@ -303,7 +309,10 @@ export default function TerminalPage() {
             </div>
 
             {/* Right: Status indicators */}
-            <StatusIndicators connected={connected} connectionStatus={status} />
+            <StatusIndicators
+              connected={pricesLive}
+              connectionStatus={status}
+            />
           </div>
         </header>
 
@@ -387,7 +396,7 @@ export default function TerminalPage() {
             changedIds={changedIds}
             priceChanges={priceChanges}
             pinnedCount={pinnedCount}
-            connected={connected}
+            connected={pricesLive}
             favoriteSet={favoriteSet}
             onSelect={(_index, portfolio) => {
               setHighlightedId(portfolio.pair_id)
@@ -403,7 +412,7 @@ export default function TerminalPage() {
         <PortfolioModal
           key={openPortfolio.pair_id}
           portfolio={livePortfolio ?? openPortfolio}
-          pricesLive={connected && livePortfolio !== null}
+          pricesLive={connected && livePortfolio?.prices_live === true}
           onClose={() => setOpenPortfolio(null)}
         />
       )}
