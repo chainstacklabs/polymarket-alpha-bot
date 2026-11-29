@@ -65,6 +65,15 @@ def test_missing_or_stale_ask_keeps_the_last_price():
     assert (out["target_price"], out["cover_price"]) == (0.3, 0.45)
 
 
+def test_expired_cached_quote_is_not_replayed():
+    old = datetime.now(timezone.utc) - timedelta(
+        seconds=pa_module.PRICE_STALE_SECONDS + 5
+    )
+    fresh = datetime.now(timezone.utc)
+    assert ps_module.live_ask({**_quote(yes_ask=0.2), "updated_at": old}, "YES") is None
+    assert ps_module.live_ask({**_quote(yes_ask=0.2), "updated_at": fresh}, "YES") == 0.2
+
+
 def test_rest_endpoint_reprices_by_market_id():
     ports = [_portfolio("a", "t1", "c1"), _portfolio("b", "t2", "c2")]
     out = recalculate_portfolios_with_live_prices(
@@ -115,6 +124,14 @@ def test_empty_book_does_not_break_the_batch(service, tmp_path):
         }
     )
     assert [p["pair_id"] for p in delta.changed] == ["b"]
+
+
+def test_full_reload_carries_the_incoming_quotes(service, tmp_path):
+    _write(tmp_path, [_portfolio("a", "ta", "ca", target=0.5)])
+    service.get_summary()  # another caller loads the file first
+    delta = service.update_prices({"ta": _quote(yes_ask=0.3)})
+    assert delta.full_reload
+    assert delta.all_portfolios[0]["target_price"] == 0.3
 
 
 def test_content_change_with_same_count_triggers_full_reload(service, tmp_path):
