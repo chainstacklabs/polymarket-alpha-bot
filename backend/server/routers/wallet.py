@@ -1,5 +1,6 @@
 """Wallet management API endpoints (deposit-wallet / sigtype-3 flow)."""
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Optional
@@ -7,6 +8,8 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from core.trading.locks import wallet_lock
+from core.wallet.encryption import InvalidPassword
 from core.wallet.storage import WalletStorage
 from core.wallet.manager import WalletManager
 
@@ -97,7 +100,8 @@ class DepositWalletResponse(BaseModel):
 async def get_status():
     """Get wallet status including deposit-wallet state, balances, approvals."""
     manager = get_wallet_manager()
-    status = manager.get_status()
+    # On-chain + Data API reads: off the event loop.
+    status = await asyncio.to_thread(manager.get_status)
 
     return WalletStatusResponse(
         exists=status.exists,
@@ -152,7 +156,10 @@ async def import_wallet(req: ImportRequest):
 
 @router.post("/set-relayer", response_model=GenerateResponse)
 async def set_relayer(req: SetRelayerRequest):
-    """Attach/replace the relayer API key + address on an existing wallet."""
+    """Attach/replace the relayer API key + address on an existing wallet.
+
+    401 if the password isn't the wallet's (nothing is changed).
+    """
     manager = get_wallet_manager()
     try:
         manager.set_relayer(req.relayer_api_key, req.relayer_address, req.password)
@@ -160,6 +167,8 @@ async def set_relayer(req: SetRelayerRequest):
             address=req.relayer_address,
             message="Relayer credentials saved.",
         )
+    except InvalidPassword:
+        raise HTTPException(status_code=401, detail="Invalid password")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -218,7 +227,8 @@ async def deploy_deposit_wallet():
     if not manager.is_unlocked:
         raise HTTPException(status_code=401, detail="Unlock wallet first")
     try:
-        deposit_address = manager.deploy_deposit_wallet()
+        async with wallet_lock():
+            deposit_address = await asyncio.to_thread(manager.deploy_deposit_wallet)
         return DepositWalletResponse(
             success=True,
             deposit_wallet_address=deposit_address,
@@ -237,7 +247,8 @@ async def approve_contracts():
     if not manager.is_unlocked:
         raise HTTPException(status_code=401, detail="Unlock wallet first")
     try:
-        deposit_address = manager.set_approvals()
+        async with wallet_lock():
+            deposit_address = await asyncio.to_thread(manager.set_approvals)
         return DepositWalletResponse(
             success=True,
             deposit_wallet_address=deposit_address,

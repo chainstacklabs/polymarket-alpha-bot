@@ -2,15 +2,13 @@
 
 from dataclasses import asdict
 from typing import Optional
-from datetime import datetime
-from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from loguru import logger
 
 from server.routers.wallet import get_wallet_manager
-from core.positions.storage import PositionStorage, PositionEntry
+from core.positions.storage import PositionStorage
 from core.positions.service import PositionService
 
 router = APIRouter()
@@ -37,31 +35,6 @@ def get_service() -> PositionService:
 # =============================================================================
 # REQUEST/RESPONSE MODELS
 # =============================================================================
-
-
-class CreatePositionRequest(BaseModel):
-    """Request to record a new position entry (called after buy-pair succeeds)."""
-
-    pair_id: str
-    entry_amount_per_side: float
-
-    target_market_id: str
-    target_position: str
-    target_token_id: str
-    target_question: str
-    target_entry_price: float
-    target_split_tx: str
-    target_clob_order_id: Optional[str] = None
-    target_clob_filled: bool = False
-
-    cover_market_id: str
-    cover_position: str
-    cover_token_id: str
-    cover_question: str
-    cover_entry_price: float
-    cover_split_tx: str
-    cover_clob_order_id: Optional[str] = None
-    cover_clob_filled: bool = False
 
 
 class UpdateNotesRequest(BaseModel):
@@ -186,44 +159,6 @@ async def get_position(position_id: str):
         raise HTTPException(status_code=404, detail="Position not found")
 
     return PositionResponse(**asdict(position))
-
-
-@router.post("", response_model=dict)
-async def create_position(req: CreatePositionRequest):
-    """
-    Record a new position entry.
-
-    Called automatically after successful buy-pair, or manually for imports.
-    """
-    entry = PositionEntry(
-        position_id=str(uuid4()),
-        pair_id=req.pair_id,
-        entry_time=datetime.utcnow().isoformat() + "Z",
-        entry_amount_per_side=req.entry_amount_per_side,
-        entry_total_cost=req.entry_amount_per_side * 2,
-        target_market_id=req.target_market_id,
-        target_position=req.target_position,
-        target_token_id=req.target_token_id,
-        target_question=req.target_question,
-        target_entry_price=req.target_entry_price,
-        target_split_tx=req.target_split_tx,
-        target_clob_order_id=req.target_clob_order_id,
-        target_clob_filled=req.target_clob_filled,
-        cover_market_id=req.cover_market_id,
-        cover_position=req.cover_position,
-        cover_token_id=req.cover_token_id,
-        cover_question=req.cover_question,
-        cover_entry_price=req.cover_entry_price,
-        cover_split_tx=req.cover_split_tx,
-        cover_clob_order_id=req.cover_clob_order_id,
-        cover_clob_filled=req.cover_clob_filled,
-        notes=None,
-    )
-
-    _storage.add(entry)
-    logger.info(f"Created position: {entry.position_id} for pair {req.pair_id}")
-
-    return {"position_id": entry.position_id, "success": True}
 
 
 @router.patch("/{position_id}/notes")

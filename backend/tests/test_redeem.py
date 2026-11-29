@@ -253,7 +253,6 @@ def _service(tmp_path, entry: dict, chain: list[float], rates: dict):
     storage = PositionStorage(tmp_path / "positions.json")
     storage.save_all([entry])
     svc = PositionService(storage=storage, wallet=MagicMock())
-    svc._backfill_ctf_ids = lambda entries: None
     svc._bulk_fetch_fee_stubs = lambda ids: None
     svc._get_balances_batch = lambda tokens, protocols=None: list(chain)
     svc.leg_payout_rates = lambda e, side: rates[side]
