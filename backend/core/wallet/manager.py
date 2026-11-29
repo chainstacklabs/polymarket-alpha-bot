@@ -122,7 +122,13 @@ class WalletManager:
     def set_relayer(
         self, relayer_api_key: str, relayer_address: str, password: str
     ) -> None:
-        """Attach/replace relayer credentials on an existing wallet."""
+        """Attach/replace relayer credentials on an existing wallet.
+
+        The relayer key is encrypted with `password`, so it must be the
+        wallet's: a different one would leave a key the next unlock can't
+        decrypt. Raises InvalidPassword if it doesn't decrypt the signing key.
+        """
+        self.storage.decrypt(password)
         self.storage.set_relayer(relayer_api_key, relayer_address, password)
         if self.is_unlocked:
             self._relayer_key = relayer_api_key
@@ -175,9 +181,10 @@ class WalletManager:
         """Deploy the deposit wallet + set trading approvals (gasless via relayer).
 
         Idempotent: the SDK no-ops if already deployed/approved. Persists the
-        derived deposit-wallet address. Returns it.
+        derived deposit-wallet address. Returns it. Blocking (relayer
+        confirmations): run it in a worker thread.
         """
-        from core.trading.secure_client import get_secure_client
+        from core.trading.secure_client import close_client, get_secure_client
 
         client = get_secure_client(self)
         if client is None:
@@ -185,19 +192,22 @@ class WalletManager:
                 "Could not init trading client (unlock + relayer key required)"
             )
 
-        # SecureClient.create() already deploys the deposit wallet
-        # (setup_gasless_wallet/is_gasless_ready are deprecated no-ops).
-        deposit_address = str(client.wallet)
-        # Persist first: the wallet exists even if approvals fail, and the
-        # dashboard's Approve button can retry them.
-        self.storage.set_deposit_wallet(deposit_address)
         try:
-            self._set_approvals(client)
-        except Exception as e:
-            logger.warning(
-                f"Trading approvals incomplete for {deposit_address}; "
-                f"retry with POST /wallet/approve-contracts: {e}"
-            )
+            # SecureClient.create() already deploys the deposit wallet
+            # (setup_gasless_wallet/is_gasless_ready are deprecated no-ops).
+            deposit_address = str(client.wallet)
+            # Persist first: the wallet exists even if approvals fail, and the
+            # dashboard's Approve button can retry them.
+            self.storage.set_deposit_wallet(deposit_address)
+            try:
+                self._set_approvals(client)
+            except Exception as e:
+                logger.warning(
+                    f"Trading approvals incomplete for {deposit_address}; "
+                    f"retry with POST /wallet/approve-contracts: {e}"
+                )
+        finally:
+            close_client(client)
         logger.info(f"Deposit wallet ready: {deposit_address}")
         return deposit_address
 
@@ -242,17 +252,21 @@ class WalletManager:
         """Set trading approvals on the deposit wallet via the relayer.
 
         Raises if a batch fails, so the caller sees the relayer's error.
+        Blocking (relayer confirmations): run it in a worker thread.
         """
-        from core.trading.secure_client import get_secure_client
+        from core.trading.secure_client import close_client, get_secure_client
 
         client = get_secure_client(self)
         if client is None:
             raise ValueError(
                 "Could not init trading client (unlock + relayer key required)"
             )
-        deposit_address = str(client.wallet)
-        self.storage.set_deposit_wallet(deposit_address)
-        self._set_approvals(client)
+        try:
+            deposit_address = str(client.wallet)
+            self.storage.set_deposit_wallet(deposit_address)
+            self._set_approvals(client)
+        finally:
+            close_client(client)
         return deposit_address
 
     # ── on-chain reads (deposit wallet; no unlock needed) ────────────────

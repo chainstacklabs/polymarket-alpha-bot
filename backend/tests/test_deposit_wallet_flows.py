@@ -87,7 +87,7 @@ def test_buy_skips_sell_below_min_order():
     wallet = MagicMock(spec=WalletManager)
     wallet.is_unlocked = True
     ex = TradingExecutor(wallet)
-    # Unwanted value = 1.0 * 0.5 = $0.50 < $1 minimum → sell skipped
+    # 1 share of NO < the market's 5-share minimum → sell skipped
     ex.get_market_info = MagicMock(return_value=_async(_market()))
 
     client = _client_for_trading()
@@ -198,6 +198,7 @@ def test_deploy_deposit_wallet_persists_and_sets_approvals():
     client.setup_trading_approvals.assert_not_called()
     wallet.storage.set_deposit_wallet.assert_called_once_with("0xDeposit")
     assert deposit == "0xDeposit"
+    client.close.assert_called_once()  # each client holds HTTP connections
 
 
 def test_approvals_sent_in_batches_of_four():
@@ -242,6 +243,7 @@ def test_set_approvals_surfaces_relayer_errors():
     with patch("core.trading.secure_client.get_secure_client", return_value=client):
         with pytest.raises(RuntimeError, match="Cloudflare"):
             wallet.set_approvals()
+    client.close.assert_called_once()
 
 
 def _async(value):

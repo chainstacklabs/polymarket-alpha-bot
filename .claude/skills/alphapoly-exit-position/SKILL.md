@@ -54,6 +54,8 @@ POST /positions/{id}/redeem
 GET /positions/{id}
 ```
 
+One action at a time per position: a second sell/merge/exit/retry/redeem while one runs gets `409` (retry when it finishes). A sell with `pending: true` was accepted but its fill isn't known yet (a "delayed" order); re-fetch the position before acting again. A redeem right after resolution can report that Polymarket hasn't marked the market closed yet; auto-redeem usually pays within a minute, so retry shortly.
+
 ## token_type Explained
 
 When entering, the system splits pUSD into YES+NO tokens and sells the side you don't want via CLOB to recover partial cost.
