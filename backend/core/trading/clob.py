@@ -52,15 +52,20 @@ def _valid_tick(value: object) -> Optional[float]:
     return tick if tick in VALID_TICK_SIZES else None
 
 
-def market_tick_size(client, token_id: str) -> float:
-    """The market's tick size from its order book (0.01 if unreadable)."""
+def market_tick_size(client, token_id: str, fallback: Optional[float] = None) -> float:
+    """The market's tick size from its live order book.
+
+    The exchange checks prices against this, and it changes as prices near
+    0 or 1 while Gamma's copy can lag. `fallback` (Gamma's tick) is used
+    only when the book can't be read, then 0.01.
+    """
     try:
         book = client.get_order_book(asset_id=token_id)
         tick = _valid_tick(book.tick_size)
     except Exception as e:
         logger.warning(f"Tick size read failed for {token_id}: {e}")
         tick = None
-    return tick or DEFAULT_TICK_SIZE
+    return tick or _valid_tick(fallback) or DEFAULT_TICK_SIZE
 
 
 @dataclass
@@ -194,7 +199,7 @@ def sell_via_clob(
             `feeSchedule`; the taker fee is taken off the proceeds. The
             order response reports the amount before fees.
         tick_size: The market's tick size (Gamma `orderPriceMinTickSize`);
-            read from the order book when not given.
+            used only if the live order book's tick can't be read.
     """
     if amount <= 0 or price <= 0:
         msg = f"Invalid sell params: amount={amount}, price={price}"
@@ -202,7 +207,7 @@ def sell_via_clob(
         return ClobSell(error=msg)
 
     try:
-        tick = _valid_tick(tick_size) or market_tick_size(client, token_id)
+        tick = market_tick_size(client, token_id, fallback=tick_size)
         min_price = compute_sell_price(
             _book_price(client, token_id, amount, price), slippage, tick
         )

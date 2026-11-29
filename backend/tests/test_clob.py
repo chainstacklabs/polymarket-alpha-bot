@@ -263,3 +263,21 @@ def test_unreadable_book_tick_defaults_to_a_cent():
     client.place_market_order.return_value = _accepted()
     sell_via_clob(client, "tok", 5.0, 0.005)
     assert client.place_market_order.call_args.kwargs["min_price"] == 0.01
+
+
+def test_live_book_tick_wins_over_a_stale_gamma_tick():
+    # Gamma still says 0.01 after the book moved to 0.001: a 0.01 floor
+    # would sit above the 0.008 bid and the sell would never fill.
+    client = _client(book_price="0.008")
+    client.get_order_book.return_value.tick_size = Decimal("0.001")
+    client.place_market_order.return_value = _accepted()
+    sell_via_clob(client, "tok", 5.0, 0.008, tick_size=0.01)
+    assert client.place_market_order.call_args.kwargs["min_price"] == 0.007
+
+
+def test_gamma_tick_used_when_the_book_tick_is_unreadable():
+    client = _client(book_price="0.005")
+    client.get_order_book.side_effect = RuntimeError("no book")
+    client.place_market_order.return_value = _accepted()
+    sell_via_clob(client, "tok", 5.0, 0.005, tick_size=0.001)
+    assert client.place_market_order.call_args.kwargs["min_price"] == 0.004
