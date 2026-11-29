@@ -29,6 +29,10 @@ class TransientError(Exception):
 class PermanentError(Exception):
     """Non-retryable failure -- 4xx (except 429) or caller-fixable problem."""
 
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status  # HTTP status, when the failure was one
+
 
 @dataclass(frozen=True)
 class RetryConfig:
@@ -120,7 +124,8 @@ async def fetch_json_with_retry(
             last_exc = e
             if classify_error(e) is PermanentError:
                 raise PermanentError(
-                    f"{endpoint}: HTTP {e.response.status_code}: {e}"
+                    f"{endpoint}: HTTP {e.response.status_code}: {e}",
+                    status=e.response.status_code,
                 ) from e
             # Transient: use Retry-After if present, else exponential backoff
             ra = _retry_after_seconds(e.response.headers, cfg)

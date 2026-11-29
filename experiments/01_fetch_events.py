@@ -203,7 +203,10 @@ async def main(tag_slugs: str, limit: int | None) -> None:
                 tag = await fetch_json(client, f"/tags/slug/{slug}")
             except httpx.HTTPStatusError as e:
                 # Gamma answers an unknown slug with 404: skip that tag
-                # instead of aborting the fetch for the others.
+                # instead of aborting the fetch for the others. Any other
+                # error aborts, so a partial dataset is never saved.
+                if e.response.status_code != 404:
+                    raise
                 log.warning(f"Tag '{slug}' not found ({e.response.status_code}), skipping")
                 continue
             if not tag:

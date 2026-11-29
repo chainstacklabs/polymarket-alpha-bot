@@ -80,11 +80,17 @@ def test_group_markets_carry_asks_fees_and_drop_unpriced():
     assert by_id["m4"].feesEnabled is False and by_id["m4"].feeSchedule is None
 
 
-def test_unknown_tag_is_skipped_not_fatal(monkeypatch):
+def _tag_fetch(status):
     async def fake_fetch(client, endpoint, params=None):
         if endpoint == "/tags/slug/nope":
-            raise PermanentError("404")
+            raise PermanentError(f"HTTP {status}", status=status)
         return {"id": "2", "label": "Politics"}
+
+    return fake_fetch
+
+
+def test_unknown_tag_is_skipped_not_fatal(monkeypatch):
+    fake_fetch = _tag_fetch(404)
 
     async def fake_pages(client, endpoint, base_params):
         return [_event("e1", "Event", [_market("m1", "A?")])]
@@ -97,6 +103,16 @@ def test_unknown_tag_is_skipped_not_fatal(monkeypatch):
     monkeypatch.setattr(fetch, "enrich_fees", no_enrich)
     events = asyncio.run(fetch.fetch_events(tag_slugs="nope,politics"))
     assert [e["id"] for e in events] == ["e1"]
+
+
+def test_other_tag_errors_abort_the_fetch(monkeypatch):
+    async def no_pages(client, endpoint, base_params):
+        return []
+
+    monkeypatch.setattr(fetch, "fetch_json_with_retry", _tag_fetch(403))
+    monkeypatch.setattr(fetch, "fetch_all_pages", no_pages)
+    with pytest.raises(PermanentError):
+        asyncio.run(fetch.fetch_events(tag_slugs="politics,nope"))
 
 
 # ── metrics ──────────────────────────────────────────────────────────────
