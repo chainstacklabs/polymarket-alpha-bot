@@ -342,7 +342,10 @@ class PriceAggregationService:
     async def _process_price_event(self, event: dict) -> None:
         """Process a single price event and update caches."""
         if event.get("type") == "disconnected":
-            self._mark_disconnected(event.get("token_ids", []))
+            markets = self._mark_disconnected(event.get("token_ids", []))
+            # Queue them so the next batch tells clients they went stale
+            async with self._callback_lock:
+                self._changed_markets.update(markets)
             return
 
         token_id = event.get("token_id")
@@ -370,8 +373,11 @@ class PriceAggregationService:
 
         self._last_update = datetime.now(timezone.utc)
 
-    def _mark_disconnected(self, token_ids: list[str]) -> None:
-        """A connection dropped: its prices are stale until fresh snapshots."""
+    def _mark_disconnected(self, token_ids: list[str]) -> set[str]:
+        """A connection dropped: its prices are stale until fresh snapshots.
+
+        Returns the affected market IDs.
+        """
         markets = set()
         for token_id in token_ids:
             if token_id in self._token_prices:
@@ -381,6 +387,7 @@ class PriceAggregationService:
         for market_id in markets:
             if market_id in self._market_prices:
                 self._market_prices[market_id]["updated_at"] = None
+        return markets
 
     def _aggregate_market_price(self, market_id: str) -> None:
         """Aggregate token prices into market YES/NO prices and quotes."""
@@ -421,11 +428,16 @@ class PriceAggregationService:
         # Get existing data to preserve non-None values
         existing = self._market_prices.get(market_id, {})
 
-        # Update market cache (preserve existing prices if new is None)
+        # Update market cache (preserve existing prices if new is None).
+        # Quotes come only from books not dropped by a disconnect: a fresh NO
+        # bid then gives the YES ask instead of YES's pre-disconnect ask.
         self._market_prices[market_id] = {
             "yes": yes_price if yes_price is not None else existing.get("yes"),
             "no": no_price if no_price is not None else existing.get("no"),
-            **market_quotes(yes_data, no_data),
+            **market_quotes(
+                yes_data if yes_data.get("timestamp") else {},
+                no_data if no_data.get("timestamp") else {},
+            ),
             "event_id": meta.get("event_id", market_id),
             "question": meta.get("question", ""),
             "updated_at": max(stamps) if stamps else None,

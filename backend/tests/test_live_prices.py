@@ -181,6 +181,34 @@ def test_prices_go_stale_on_disconnect_and_with_age(aggregator):
     assert aggregator.get_market_prices()["m"]["stale"] is True
 
 
+def test_disconnect_staleness_reaches_portfolio_clients(aggregator):
+    now = datetime.now(timezone.utc)
+    event = {"token_id": "y", "bid": 0.4, "ask": 0.42, "timestamp": now}
+    asyncio.run(aggregator._process_price_event(event))
+    aggregator._changed_markets.clear()  # the batch loop sent it
+
+    asyncio.run(aggregator._process_price_event({"type": "disconnected", "token_ids": ["y"]}))
+    assert aggregator._changed_markets == {"m"}  # next batch sends stale=True
+
+
+def test_disconnected_token_book_is_not_used_for_quotes(aggregator):
+    now = datetime.now(timezone.utc)
+    asyncio.run(
+        aggregator._process_price_event(
+            {"token_id": "y", "bid": 0.4, "ask": 0.42, "timestamp": now}
+        )
+    )
+    asyncio.run(aggregator._process_price_event({"type": "disconnected", "token_ids": ["y"]}))
+    asyncio.run(
+        aggregator._process_price_event(
+            {"token_id": "n", "bid": 0.55, "ask": 0.57, "timestamp": now}
+        )
+    )
+    m = aggregator.get_market_prices()["m"]
+    # YES ask mirrored from the live NO bid, not YES's pre-disconnect 0.42
+    assert (m["yes_ask"], m["no_ask"], m["stale"]) == (0.45, 0.57, False)
+
+
 def test_unsubscribed_markets_are_forgotten(aggregator):
     aggregator._market_prices["gone"] = {"yes": 0.5}
     aggregator._token_prices["gone_token"] = {"bid": 0.5}
@@ -339,12 +367,40 @@ def test_backoff_is_not_reset_by_a_short_lived_connection(monkeypatch):
     async def scenario():
         client = ClobWebSocketClient(asyncio.Queue(), connect=lambda u, **k: SilentSocket())
         await client.start(["a"])
-        while len(delays) < 3:
-            await real_sleep(0.01)
-        await client.stop()
+        try:
+            deadline = asyncio.get_running_loop().time() + 5
+            while len(delays) < 3:
+                if asyncio.get_running_loop().time() > deadline:
+                    pytest.fail(f"only {len(delays)} reconnects in 5 s: {delays}")
+                await real_sleep(0.01)
+        finally:
+            await client.stop()
 
     asyncio.run(scenario())
     assert delays[:3] == [backoff_seconds(0), backoff_seconds(1), backoff_seconds(2)]
+
+
+def test_resubscribe_marks_the_replaced_tokens_stale():
+    opened = []
+
+    def connect(url, **kwargs):
+        opened.append(SilentSocket())
+        return opened[-1]
+
+    async def scenario():
+        queue = asyncio.Queue()
+        client = ClobWebSocketClient(queue, connect=connect)
+        await client.start(["a", "b"])
+        await asyncio.sleep(0.01)
+        await client.resubscribe(["a", "b"])  # unchanged: nothing happens
+        unchanged = queue.qsize()
+        await client.resubscribe(["a", "b", "c"])
+        await client.stop()
+        return unchanged, queue
+
+    unchanged, queue = asyncio.run(scenario())
+    assert unchanged == 0
+    assert queue.get_nowait() == {"type": "disconnected", "token_ids": ["a", "b"]}
 
 
 def test_many_tokens_open_several_connections():
