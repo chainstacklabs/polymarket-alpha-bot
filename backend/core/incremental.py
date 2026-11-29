@@ -28,7 +28,8 @@ An event whose markets didn't change is skipped, unless its last processing
 never finished: a pending marker is set before the group is saved and cleared
 after the export, so an interrupted run is redone on the next poll. If
 implication extraction fails nothing is cached, so the poller retries the
-event on its next poll.
+event on its next poll. The same goes for pairs whose validation call
+failed: what did validate is merged, and the event is redone next poll.
 
 `process_new_event_sync` runs one event in a worker thread with its own event
 loop, so SQLite, JSON exports and expansion don't block price streaming on
@@ -181,7 +182,10 @@ async def process_new_event(
         result = await _expand_validate_merge(
             group_dict, active_groups, state, dropped_market_ids
         )
-        state.delete_metadata(pending_key(group_id))
+        # Pairs whose validation call failed stay uncached: keep the marker
+        # so the next poll redoes the event instead of calling it unchanged
+        if not result.get("validation_failed"):
+            state.delete_metadata(pending_key(group_id))
         result["case"] = "B" if is_new_group else "A"
 
         # Add timing
@@ -245,12 +249,16 @@ async def _expand_validate_merge(
     )
 
     validated_pairs: list[dict] = []
+    validation_failed = 0
     if candidate_pairs:
         logger.info(f"Generated {len(candidate_pairs)} candidate pairs")
-        validated_pairs, _ = await validate_pairs(
+        validated_pairs, validation_summary = await validate_pairs(
             candidate_pairs=candidate_pairs,
             state=state,
             llm_model=VALIDATION_LLM_MODEL,
+        )
+        validation_failed = validation_summary.get("rejection_reasons", {}).get(
+            "llm_failed", 0
         )
 
     # Existing portfolios whose verdict isn't current and valid are dropped
@@ -276,6 +284,8 @@ async def _expand_validate_merge(
         "new_pairs": len(candidate_pairs),
         "validated_pairs": len(validated_pairs),
         "portfolios": portfolio_summary.get("total_portfolios", len(portfolios)),
+        # Pairs sent to the LLM without a verdict back (retried next poll)
+        "validation_failed": validation_failed,
     }
 
 

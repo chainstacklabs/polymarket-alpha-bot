@@ -282,3 +282,35 @@ def test_insufficient_markets_is_remembered(monkeypatch):
     )
     service = market_poller.MarketPollingService()
     assert asyncio.run(service._process_event({"id": "E"})) is True
+
+
+class ValidationDown(Scripted):
+    async def complete(self, messages, temperature=0.1):
+        if not messages[0]["content"].startswith("Find ONLY logically necessary"):
+            raise RuntimeError("provider down")
+        return await super().complete(messages, temperature)
+
+
+def test_failed_validation_is_retried_on_the_next_poll(live, monkeypatch):
+    _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    failed = _process(live, monkeypatch, _event("H", "Held", ["h1"]), ValidationDown())
+    assert failed["validation_failed"] == 1
+    assert not (live / "portfolios.json").exists() or _pairs(live) == set()
+
+    llm = Scripted()
+    retried = _process(live, monkeypatch, _event("H", "Held", ["h1"]), llm)
+    assert retried["case"] == "A" and not retried.get("validation_failed")
+    assert llm.validated == 1
+    assert _pairs(live) == {("h1", "c1")}
+    again = _process(live, monkeypatch, _event("H", "Held", ["h1"]), Scripted())
+    assert again == {"skipped": True, "reason": "unchanged"}
+
+
+def test_validation_failures_are_not_marked_seen(monkeypatch):
+    monkeypatch.setattr(
+        market_poller,
+        "process_new_event_sync",
+        lambda e: {"case": "B", "validation_failed": 2},
+    )
+    service = market_poller.MarketPollingService()
+    assert asyncio.run(service._process_event({"id": "E"})) is False

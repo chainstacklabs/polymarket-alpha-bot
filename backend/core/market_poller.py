@@ -373,6 +373,12 @@ class MarketPollingService:
                 logger.info(f"Event {event_id} skipped: {result.get('reason')}")
                 # Don't mark as seen - might have markets later
                 return False
+            if result.get("validation_failed"):
+                logger.info(
+                    f"Event {event_id}: {result['validation_failed']} pair(s) "
+                    "without a verdict, retried next poll"
+                )
+                return False
             else:
                 logger.info(
                     f"Event {event_id} processed: "
