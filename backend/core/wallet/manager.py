@@ -15,7 +15,7 @@ from web3 import Web3
 from loguru import logger
 
 from core.wallet.storage import WalletStorage
-from core.wallet.contracts import CONTRACTS, ERC20_ABI
+from core.wallet.contracts import CONTRACTS, ERC20_ABI, neg_risk_adapter_approved
 
 # Approvals per relayed transaction. The relayer rejected all 17 in one batch
 # (Cloudflare 400) and accepted batches of 4 (2026-11-23, SDK 0.20.0).
@@ -200,7 +200,10 @@ class WalletManager:
             # dashboard's Approve button can retry them.
             self.storage.set_deposit_wallet(deposit_address)
             try:
-                self._set_approvals(client)
+                self._set_approvals(
+                    client,
+                    neg_risk_adapter_approved(self._get_web3(), deposit_address),
+                )
             except Exception as e:
                 logger.warning(
                     f"Trading approvals incomplete for {deposit_address}; "
@@ -212,8 +215,11 @@ class WalletManager:
         return deposit_address
 
     @staticmethod
-    def _set_approvals(client) -> int:
+    def _set_approvals(client, neg_risk_adapter_approved: Optional[bool]) -> int:
         """Grant the SDK's missing trading approvals in small relayed batches.
+
+        Also grants the NegRiskAdapter CTF approval the SDK leaves out (needed
+        to sell on neg-risk markets) unless `neg_risk_adapter_approved` is True.
 
         `setup_trading_approvals()` sends every missing approval (17 on a new
         wallet) as one relayed batch, which the relayer rejects (Cloudflare
@@ -238,6 +244,15 @@ class WalletManager:
             )
             for a in missing.erc1155
         ]
+        # Missing, or unknown (no RPC): granting it twice is harmless.
+        if neg_risk_adapter_approved is not True:
+            calls.append(
+                erc1155_set_approval_for_all_call(
+                    token_address=CONTRACTS["CTF"],
+                    operator=CONTRACTS["NEG_RISK_ADAPTER"],
+                    approved=True,
+                )
+            )
         batches = [
             calls[i : i + APPROVAL_BATCH_SIZE]
             for i in range(0, len(calls), APPROVAL_BATCH_SIZE)
@@ -264,7 +279,9 @@ class WalletManager:
         try:
             deposit_address = str(client.wallet)
             self.storage.set_deposit_wallet(deposit_address)
-            self._set_approvals(client)
+            self._set_approvals(
+                client, neg_risk_adapter_approved(self._get_web3(), deposit_address)
+            )
         finally:
             close_client(client)
         return deposit_address
@@ -315,6 +332,8 @@ class WalletManager:
                 state = client.get_trading_approvals_state(wallet=deposit)
         except Exception as e:
             logger.warning(f"Could not read trading approvals for {deposit}: {e}")
+            return False
+        if neg_risk_adapter_approved(self._get_web3(), deposit) is False:
             return False
         return state.is_fully_approved
 

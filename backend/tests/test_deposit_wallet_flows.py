@@ -206,7 +206,7 @@ def test_approvals_sent_in_batches_of_four():
     client = _client_for_trading()
     client.get_trading_approvals_state.return_value = _missing_approvals(9, 8)
 
-    assert WalletManager._set_approvals(client) == 17
+    assert WalletManager._set_approvals(client, True) == 17
 
     sizes = [len(c.kwargs["calls"]) for c in client.execute_transaction.call_args_list]
     assert sizes == [4, 4, 4, 4, 1]
@@ -217,7 +217,7 @@ def test_no_approval_transaction_when_fully_approved():
     client = _client_for_trading()
     client.get_trading_approvals_state.return_value = _missing_approvals(0, 0)
 
-    assert WalletManager._set_approvals(client) == 0
+    assert WalletManager._set_approvals(client, True) == 0
     client.execute_transaction.assert_not_called()
 
 
@@ -304,3 +304,16 @@ def test_sdk_autospec_rejects_unknown_kwargs():
     except TypeError:
         return
     raise AssertionError("autospec should reject kwargs the SDK doesn't accept")
+
+
+def test_set_approvals_adds_neg_risk_adapter_when_missing_or_unknown():
+    """The SDK's set omits it; selling on neg-risk markets needs it."""
+    from core.wallet.contracts import CONTRACTS
+
+    for state in (False, None):
+        client = _client_for_trading()
+        client.get_trading_approvals_state.return_value = _missing_approvals(0, 0)
+        assert WalletManager._set_approvals(client, state) == 1
+        (call,) = client.execute_transaction.call_args.kwargs["calls"]
+        assert CONTRACTS["NEG_RISK_ADAPTER"][2:].lower() in call.data.lower()
+        assert call.to.lower() == CONTRACTS["CTF"].lower()
