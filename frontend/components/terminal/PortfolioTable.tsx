@@ -53,13 +53,14 @@ const COLUMN_HINTS: Record<string, ColumnHint> = {
   cost: {
     title: 'Total cost',
     beginner:
-      'How much you need to invest to buy both positions. Lower is better.',
-    pro: 'Sum of main + backup prices. Cost < $1.00 = guaranteed profit potential.',
+      'Price of one share of each bet at the current ask. Lower is better.',
+    pro: 'Main ask + backup ask per share pair. A cost under $1.00 is not a guaranteed profit: the backup only pays if the logic holds.',
   },
   return: {
     title: 'Expected return',
-    beginner: 'Your profit if the strategy works. Green means profit.',
-    pro: 'Formula: (1 - total_cost) / total_cost × 100%.',
+    beginner:
+      'Expected profit after fees, as a percentage of what you pay. Green means profit.',
+    pro: 'expected_profit / total_cost × 100%, where expected_profit = expected payout − total_cost − fees per share pair.',
   },
 }
 
@@ -275,6 +276,9 @@ export function PortfolioTable({
               const index = virtualRow.index
               const p = portfolios[index]
               const isProfitable = p.expected_profit > 0.001
+              // expected_profit is $ per share pair; show it relative to cost
+              const returnPct =
+                p.total_cost > 0 ? (p.expected_profit / p.total_cost) * 100 : 0
               const viabilityPercent =
                 p.viability_score !== undefined
                   ? (p.viability_score * 100).toFixed(0)
@@ -405,8 +409,8 @@ export function PortfolioTable({
                     <span
                       className={`${styles.fontSize} font-mono font-medium ${isProfitable ? 'text-emerald' : 'text-rose'}`}
                     >
-                      {isProfitable ? '+' : ''}
-                      {(p.expected_profit * 100).toFixed(1)}%
+                      {returnPct > 0 ? '+' : ''}
+                      {returnPct.toFixed(1)}%
                     </span>
                   </div>
                 </div>

@@ -55,15 +55,16 @@ export default function TerminalPage() {
 
   // Local UI state
   const [profitableOnly, setProfitableOnly] = useState(false)
-  const [selectedPortfolio, setSelectedPortfolio] = useState<Portfolio | null>(
-    null
-  )
+  // Snapshot of the pair the modal was opened for; the modal shows the live
+  // version of the same pair_id while it is still in the list.
+  const [openPortfolio, setOpenPortfolio] = useState<Portfolio | null>(null)
   const [filter, setFilter] = useState('')
   // Defer filter value to avoid blocking UI during expensive sort/filter operations
   const deferredFilter = useDeferredValue(filter)
 
-  // Keyboard navigation state
-  const [selectedIndex, setSelectedIndex] = useState<number>(-1)
+  // Keyboard navigation state: track the highlighted pair by id, since the
+  // list re-sorts on every price tick
+  const [highlightedId, setHighlightedId] = useState<string | null>(null)
   const [showHelp, setShowHelp] = useState(false)
 
   // Fixed density
@@ -188,44 +189,49 @@ export default function TerminalPage() {
     return sortedPortfolios.filter((p) => favoriteSet.has(p.pair_id)).length
   }, [sortedPortfolios, favoriteSet])
 
-  // Clamp selectedIndex to valid range (computed during render, not in an effect)
-  const effectiveSelectedIndex =
-    sortedPortfolios.length === 0
-      ? -1
-      : Math.min(selectedIndex, sortedPortfolios.length - 1)
+  // Row index of the highlighted pair (computed during render)
+  const effectiveSelectedIndex = highlightedId
+    ? sortedPortfolios.findIndex((p) => p.pair_id === highlightedId)
+    : -1
 
-  // Keyboard shortcuts
+  const livePortfolio = useMemo(
+    () =>
+      openPortfolio
+        ? (portfolios.find((p) => p.pair_id === openPortfolio.pair_id) ?? null)
+        : null,
+    [portfolios, openPortfolio]
+  )
+
+  // Keyboard shortcuts — off while a modal is open: the modal owns the
+  // keyboard (Esc mid-trade, Enter on its buttons)
   useKeyboardShortcuts(
     {
       onNavigateDown: () => {
-        setSelectedIndex((prev) =>
-          Math.min(prev + 1, sortedPortfolios.length - 1)
+        if (sortedPortfolios.length === 0) return
+        const next = Math.min(
+          effectiveSelectedIndex + 1,
+          sortedPortfolios.length - 1
         )
+        setHighlightedId(sortedPortfolios[next].pair_id)
       },
       onNavigateUp: () => {
-        setSelectedIndex((prev) => Math.max(prev - 1, 0))
+        if (sortedPortfolios.length === 0) return
+        const next = Math.max(effectiveSelectedIndex - 1, 0)
+        setHighlightedId(sortedPortfolios[next].pair_id)
       },
       onSelect: () => {
-        if (
-          effectiveSelectedIndex >= 0 &&
-          effectiveSelectedIndex < sortedPortfolios.length
-        ) {
-          setSelectedPortfolio(sortedPortfolios[effectiveSelectedIndex])
+        if (effectiveSelectedIndex >= 0) {
+          setOpenPortfolio(sortedPortfolios[effectiveSelectedIndex])
         }
       },
-      onClose: () => {
-        if (selectedPortfolio) {
-          setSelectedPortfolio(null)
-        } else if (showHelp) {
-          setShowHelp(false)
-        }
-      },
+      // Esc in the search box only blurs it (handled in the hook)
+      onClose: () => {},
       onToggleProfitable: () => setProfitableOnly((prev) => !prev),
       onFocusSearch: () => searchInputRef.current?.focus(),
       onRefresh: () => fetchData(),
       onShowHelp: () => setShowHelp(true),
     },
-    { enabled: !showHelp, searchInputRef }
+    { enabled: !showHelp && !openPortfolio, searchInputRef }
   )
 
   // Calculate stats from WebSocket summary (real-time) with REST fallback
@@ -286,7 +292,10 @@ export default function TerminalPage() {
                 <span className="text-2xl font-semibold font-mono text-cyan">
                   {totalCount}
                 </span>
-                <div className="text-xs text-text-muted leading-tight">
+                <div
+                  className="text-xs text-text-muted leading-tight cursor-help"
+                  title="Tier 1 strategies only: the best tier by net return after fees and available liquidity"
+                >
                   <p>strategies</p>
                   <p className="text-text-muted/70">
                     {profitableCount} profitable
@@ -382,9 +391,9 @@ export default function TerminalPage() {
             pinnedCount={pinnedCount}
             connected={connected}
             favoriteSet={favoriteSet}
-            onSelect={(index, portfolio) => {
-              setSelectedIndex(index)
-              setSelectedPortfolio(portfolio)
+            onSelect={(_index, portfolio) => {
+              setHighlightedId(portfolio.pair_id)
+              setOpenPortfolio(portfolio)
             }}
             onToggleFavorite={toggleFavorite}
           />
@@ -392,10 +401,12 @@ export default function TerminalPage() {
       </div>
 
       {/* Portfolio Detail Modal */}
-      {selectedPortfolio && (
+      {openPortfolio && (
         <PortfolioModal
-          portfolio={selectedPortfolio}
-          onClose={() => setSelectedPortfolio(null)}
+          key={openPortfolio.pair_id}
+          portfolio={livePortfolio ?? openPortfolio}
+          pricesLive={connected && livePortfolio !== null}
+          onClose={() => setOpenPortfolio(null)}
         />
       )}
 

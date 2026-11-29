@@ -187,12 +187,20 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   )
 
   const lock = useCallback(async (): Promise<void> => {
-    await fetch(`${apiBase}/wallet/lock`, { method: 'POST' })
-    // Optimistic update - don't wait for slow RPC calls in refresh()
+    const res = await fetch(`${apiBase}/wallet/lock`, { method: 'POST' })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}))
+      // The key may still be loaded on the backend: re-read the real state
+      // instead of showing "Locked".
+      refresh()
+      throw new Error(err.detail || 'Failed to lock wallet')
+    }
+    // Show locked right away; the status refresh re-reads balances (slow RPC)
     setStatus((prev) =>
       prev ? { ...prev, unlocked: false, balances: null } : null
     )
-  }, [apiBase])
+    refresh()
+  }, [apiBase, refresh])
 
   // Lost password: the backend renames wallet.enc aside (it isn't deleted),
   // so a new wallet can be generated or imported.

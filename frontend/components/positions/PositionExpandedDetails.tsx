@@ -1,7 +1,6 @@
 'use client'
 
-import { useState, useSyncExternalStore } from 'react'
-import { getApiBaseUrl } from '@/config/api-config'
+import { useSyncExternalStore } from 'react'
 import {
   getOrderSettings,
   subscribeSettings,
@@ -9,29 +8,23 @@ import {
   getSettingsServerSnapshot,
 } from '@/components/OrderSettings'
 import type { Position } from '@/app/positions/page'
+import {
+  exitConfirmMessage,
+  exitPosition,
+  getSideStatus,
+  positionHasTokens,
+  positionSelling,
+  removePosition,
+  toneClasses,
+  type ActionOutcome,
+  type RunPositionAction,
+} from './positionActions'
 
 interface PositionExpandedDetailsProps {
   position: Position
-  onRefresh: () => void
-}
-
-interface ExitResult {
-  success: boolean
-  message: string
-  total: number
-}
-
-function getSideStatus(
-  filled: boolean,
-  orderId: string | null,
-  unwantedBalance: number
-): { label: string; color: string } {
-  if (unwantedBalance >= 0.01) {
-    if (orderId && !filled) return { label: 'PENDING', color: 'text-amber' }
-    return { label: 'NEEDS SELL', color: 'text-rose' }
-  }
-  if (!orderId && !filled) return { label: 'NEEDS SELL', color: 'text-rose' }
-  return { label: 'RECOVERED', color: 'text-emerald' }
+  busyAction: string | null
+  outcome: ActionOutcome | null
+  runAction: RunPositionAction
 }
 
 function formatTxHash(hash: string): string {
@@ -67,23 +60,14 @@ function estimateSideExit(
 
 export function PositionExpandedDetails({
   position: p,
-  onRefresh,
+  busyAction,
+  outcome,
+  runAction,
 }: PositionExpandedDetailsProps) {
-  const [loading, setLoading] = useState(false)
-  const [result, setResult] = useState<ExitResult | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [deleting, setDeleting] = useState(false)
-
-  const targetStatus = getSideStatus(
-    p.target_clob_filled,
-    p.target_clob_order_id,
-    p.target_unwanted_balance
-  )
-  const coverStatus = getSideStatus(
-    p.cover_clob_filled,
-    p.cover_clob_order_id,
-    p.cover_unwanted_balance
-  )
+  const targetStatus = getSideStatus(p, 'target')
+  const coverStatus = getSideStatus(p, 'cover')
+  const selling = positionSelling(p)
+  const blocked = !!busyAction || selling
 
   const rawSettings = useSyncExternalStore(
     subscribeSettings,
@@ -108,71 +92,39 @@ export function PositionExpandedDetails({
   const totalMerge = targetEst.mergeValue + coverEst.mergeValue
   const totalSell = targetEst.sellValue + coverEst.sellValue
 
-  const hasTokens =
-    p.target_balance > 0.01 ||
-    p.target_unwanted_balance > 0.01 ||
-    p.cover_balance > 0.01 ||
-    p.cover_unwanted_balance > 0.01 ||
-    (p.target_split_tx && !p.target_clob_order_id && !p.target_clob_filled) ||
-    (p.cover_split_tx && !p.cover_clob_order_id && !p.cover_clob_filled)
+  const hasTokens = positionHasTokens(p)
 
-  const handleExit = async () => {
-    setLoading(true)
-    setError(null)
-    setResult(null)
-    try {
-      const res = await fetch(
-        `${getApiBaseUrl()}/positions/${p.position_id}/exit`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ slippage: settings.slippage }),
-        }
-      )
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || 'Exit failed')
-      setResult({
-        success: data.success,
-        message: data.message,
-        total: data.total_recovered,
-      })
-      onRefresh()
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed')
-    } finally {
-      setLoading(false)
-    }
+  const handleExit = () => {
+    if (!window.confirm(exitConfirmMessage(settings.slippage, totalEstimate)))
+      return
+    runAction('exit', () => exitPosition(p.position_id, settings.slippage))
   }
 
-  const handleDelete = async () => {
-    if (!confirm('Remove from list? Your tokens are NOT affected.')) return
-    setDeleting(true)
-    try {
-      await fetch(`${getApiBaseUrl()}/positions/${p.position_id}`, {
-        method: 'DELETE',
-      })
-      onRefresh()
-    } catch (e) {
-      console.error(e)
-    } finally {
-      setDeleting(false)
-    }
+  const handleDelete = () => {
+    if (!window.confirm('Remove from list? Your tokens are NOT affected.'))
+      return
+    runAction('remove', () => removePosition(p.position_id))
   }
 
   return (
     <div className="bg-surface-elevated border-t border-border">
       {/* Banners */}
-      {error && (
-        <div className="mx-3 mt-2 px-2 py-1.5 bg-rose/10 border border-rose/25 rounded text-rose text-xs font-mono">
-          {error}
+      {outcome && (
+        <div
+          className={`mx-3 mt-2 px-2 py-1.5 rounded text-xs font-mono ${toneClasses[outcome.tone]}`}
+        >
+          <p>{outcome.message}</p>
+          {outcome.details?.map((d) => (
+            <p key={d} className="mt-0.5 opacity-80">
+              {d}
+            </p>
+          ))}
         </div>
       )}
-      {result && (
-        <div
-          className={`mx-3 mt-2 px-2 py-1.5 rounded text-xs font-mono ${result.success ? 'bg-emerald/10 border border-emerald/25 text-emerald' : 'bg-amber/10 border border-amber/25 text-amber'}`}
-        >
-          {result.message}
-          {result.total > 0 && ` — recovered $${result.total.toFixed(2)}`}
+      {selling && (
+        <div className="mx-3 mt-2 px-2 py-1.5 rounded text-xs font-mono bg-amber/10 border border-amber/25 text-amber">
+          A sell is running on Polymarket for this position — actions are paused
+          until it finishes.
         </div>
       )}
 
@@ -288,13 +240,15 @@ export function PositionExpandedDetails({
           </div>
           <button
             onClick={handleExit}
-            disabled={loading}
+            disabled={blocked}
             className="px-3 py-1 text-xs font-mono font-medium bg-cyan/15 text-cyan hover:bg-cyan/25 rounded border border-cyan/30 disabled:opacity-50 flex items-center gap-1.5 shrink-0"
           >
-            {loading && (
+            {busyAction === 'exit' && (
               <span className="w-2.5 h-2.5 border border-current border-t-transparent rounded-full animate-spin" />
             )}
-            {loading ? 'Exiting...' : `Exit → $${totalEstimate.toFixed(2)}`}
+            {busyAction === 'exit'
+              ? 'Exiting...'
+              : `Exit → ~$${totalEstimate.toFixed(2)}`}
           </button>
         </div>
       )}
@@ -326,10 +280,10 @@ export function PositionExpandedDetails({
         </div>
         <button
           onClick={handleDelete}
-          disabled={deleting}
+          disabled={blocked}
           className="text-text-muted hover:text-rose disabled:opacity-50 font-mono"
         >
-          {deleting ? '...' : 'remove'}
+          {busyAction === 'remove' ? '...' : 'remove'}
         </button>
       </div>
     </div>

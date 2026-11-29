@@ -57,6 +57,14 @@ export function useKeyboardShortcuts(
       // Don't process other shortcuts when typing
       if (isInputFocused) return
 
+      // Enter/Space on a focused control activates that control natively
+      const isControlFocused =
+        target.tagName === 'BUTTON' ||
+        target.tagName === 'A' ||
+        target.tagName === 'SELECT' ||
+        target.getAttribute('role') === 'button'
+      if (isControlFocused && event.key === 'Enter') return
+
       switch (event.key) {
         // Navigation
         case 'j':

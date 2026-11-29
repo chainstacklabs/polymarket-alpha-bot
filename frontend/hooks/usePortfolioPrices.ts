@@ -28,7 +28,17 @@ interface FilterState {
   profitableOnly: boolean
 }
 
-type ConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'error'
+/**
+ * connected    - live data (WebSocket, or REST polling that is succeeding)
+ * connecting   - first WebSocket attempt in progress
+ * disconnected - WebSocket dropped, reconnecting; prices may be stale
+ * error        - REST polling is failing too; prices are stale
+ */
+export type ConnectionStatus =
+  | 'connecting'
+  | 'connected'
+  | 'disconnected'
+  | 'error'
 
 interface PriceChange {
   direction: 'up' | 'down'
@@ -57,6 +67,9 @@ const RECONNECT_DELAY = 5000
 const CHANGE_FLASH_DURATION = 2000
 const POLLING_INTERVAL = 3000 // Fallback polling interval when WS fails
 const WS_TIMEOUT = 5000 // Time to wait for WS before falling back to polling
+// While polling, retry the WebSocket with backoff so it recovers on its own
+const WS_RETRY_MIN = 10000
+const WS_RETRY_MAX = 60000
 
 // =============================================================================
 // HOOK
@@ -83,6 +96,7 @@ export function usePortfolioPrices(
   const wsFailedRef = useRef(false) // Track if WS has failed (use polling instead)
   const statusRef = useRef<ConnectionStatus>(status) // Ref for stable callback identity
   const connectRef = useRef<() => void>(() => {}) // Lets the reconnect timer call the latest connect
+  const wsRetryDelayRef = useRef(WS_RETRY_MIN) // Backoff for WS retries while polling
 
   // Keep statusRef in sync with status state
   useEffect(() => {
@@ -102,9 +116,10 @@ export function usePortfolioPrices(
         ...(filters.profitableOnly && { profitable_only: 'true' }),
       })
       const res = await fetch(`${getApiBaseUrl()}/data/portfolios?${params}`)
-      if (!res.ok) return
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
 
       const data = await res.json()
+      if (!mountedRef.current) return
       // API returns { data: { portfolios: [...] }, ... }
       const fetchedPortfolios = (data.data?.portfolios ||
         data.portfolios ||
@@ -117,12 +132,19 @@ export function usePortfolioPrices(
       setPortfolios(fetchedPortfolios)
       if (data.summary) setSummary(data.summary)
 
-      // Mark as connected (via polling)
-      if (statusRef.current !== 'connected') {
+      // Mark as connected (via polling) unless the WebSocket owns the status
+      if (
+        statusRef.current !== 'connected' &&
+        wsRef.current?.readyState !== WebSocket.OPEN
+      ) {
         setStatus('connected')
       }
     } catch (e) {
       console.error('REST fetch failed:', e)
+      // Prices on screen are now stale; don't keep showing "Live"
+      if (mountedRef.current && wsRef.current?.readyState !== WebSocket.OPEN) {
+        setStatus('error')
+      }
     }
   }, []) // No dependencies - uses refs for stable identity
 
@@ -200,7 +222,9 @@ export function usePortfolioPrices(
       wsRef.current = null
     }
 
-    setStatus('connecting')
+    // While polling keeps data flowing, a background WS retry doesn't change
+    // the status shown to the user.
+    if (!pollingIntervalRef.current) setStatus('connecting')
 
     try {
       const ws = new WebSocket(getWsUrl())
@@ -213,6 +237,7 @@ export function usePortfolioPrices(
         }
         setStatus('connected')
         wsFailedRef.current = false
+        wsRetryDelayRef.current = WS_RETRY_MIN
         stopPolling() // Stop polling if WS connects
 
         // Send initial filters immediately so server uses correct filters for 'initial' message
@@ -339,10 +364,19 @@ export function usePortfolioPrices(
         }
         wsRef.current = null
 
-        // If WS has failed before, use polling instead of reconnecting
+        // WS failed: keep polling (it sets the status from its own results)
+        // and retry the WebSocket in the background with backoff.
         if (wsFailedRef.current) {
-          setStatus('connected') // Show as connected (via polling)
           startPolling()
+          if (mountedRef.current) {
+            const delay = wsRetryDelayRef.current
+            wsRetryDelayRef.current = Math.min(delay * 2, WS_RETRY_MAX)
+            if (reconnectTimeoutRef.current)
+              clearTimeout(reconnectTimeoutRef.current)
+            reconnectTimeoutRef.current = setTimeout(() => {
+              connectRef.current()
+            }, delay)
+          }
           return
         }
 
@@ -388,12 +422,20 @@ export function usePortfolioPrices(
           )
           wsFailedRef.current = true
           startPolling()
+          ws.close() // onclose schedules the next WS retry
         }
       }, WS_TIMEOUT)
     } catch (e) {
       console.error('Failed to connect WebSocket:', e)
       wsFailedRef.current = true
       startPolling() // Fall back to polling
+      if (mountedRef.current) {
+        const delay = wsRetryDelayRef.current
+        wsRetryDelayRef.current = Math.min(delay * 2, WS_RETRY_MAX)
+        reconnectTimeoutRef.current = setTimeout(() => {
+          connectRef.current()
+        }, delay)
+      }
     }
   }, [startPolling, stopPolling])
 

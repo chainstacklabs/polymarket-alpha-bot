@@ -1,43 +1,17 @@
 'use client'
 
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import type { Position } from '@/app/positions/page'
 import { PositionExpandedDetails } from './PositionExpandedDetails'
 import { PositionActionsDropdown } from './PositionActionsDropdown'
+import { getRowStatus, type ActionOutcome } from './positionActions'
 
 interface PositionTableRowProps {
   position: Position
   onRefresh: () => void
-}
-
-function getStatusIcon(p: Position): {
-  icon: string
-  color: string
-  border: string
-} {
-  // Red: unwanted tokens still held, or CLOB sell never executed
-  const hasUnwanted =
-    p.target_unwanted_balance > 0.01 || p.cover_unwanted_balance > 0.01
-  const clobNeverRan =
-    (!p.target_clob_order_id && !p.target_clob_filled) ||
-    (!p.cover_clob_order_id && !p.cover_clob_filled)
-
-  if (hasUnwanted || clobNeverRan) {
-    return { icon: '✗', color: 'text-rose', border: 'border-l-rose' }
-  }
-
-  // Amber: pending or partial
-  if (p.state === 'pending' || p.state === 'partial') {
-    return { icon: '⏳', color: 'text-amber', border: 'border-l-amber' }
-  }
-
-  // Gray: closed
-  if (p.state === 'complete') {
-    return { icon: '—', color: 'text-text-muted', border: '' }
-  }
-
-  // Green: active and healthy
-  return { icon: '✓', color: 'text-emerald', border: '' }
+  busyAction: string | null
+  onBeginAction: (positionId: string, action: string) => boolean
+  onEndAction: (positionId: string) => void
 }
 
 function formatRelativeTime(isoString: string): string {
@@ -58,9 +32,29 @@ function formatRelativeTime(isoString: string): string {
 export function PositionTableRow({
   position: p,
   onRefresh,
+  busyAction,
+  onBeginAction,
+  onEndAction,
 }: PositionTableRowProps) {
   const [expanded, setExpanded] = useState(false)
-  const status = getStatusIcon(p)
+  // Last action result, kept per row so it survives polling refreshes
+  const [outcome, setOutcome] = useState<ActionOutcome | null>(null)
+  const status = getRowStatus(p)
+  const positionId = p.position_id
+
+  const runAction = useCallback(
+    async (action: string, fn: () => Promise<ActionOutcome | null>) => {
+      if (!onBeginAction(positionId, action)) return
+      setOutcome(null)
+      try {
+        setOutcome(await fn())
+      } finally {
+        onEndAction(positionId)
+        onRefresh()
+      }
+    },
+    [positionId, onBeginAction, onEndAction, onRefresh]
+  )
 
   return (
     <>
@@ -70,7 +64,7 @@ export function PositionTableRow({
       >
         {/* Status */}
         <td className="px-3 py-2.5">
-          <span className={`text-base ${status.color}`} title={p.state}>
+          <span className={`text-base ${status.color}`} title={status.title}>
             {status.icon}
           </span>
         </td>
@@ -114,14 +108,14 @@ export function PositionTableRow({
             }
           >
             {p.cost_estimated ? '~' : ''}$
-            {(p.entry_net_cost ?? p.entry_total_cost).toFixed(0)}
+            {(p.entry_net_cost ?? p.entry_total_cost).toFixed(2)}
           </span>
         </td>
 
         {/* Value */}
         <td className="px-3 py-2.5">
           <span className="text-sm font-mono text-text-primary">
-            ${p.current_value.toFixed(0)}
+            ${p.current_value.toFixed(2)}
           </span>
         </td>
 
@@ -154,7 +148,12 @@ export function PositionTableRow({
 
         {/* Actions */}
         <td className="px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
-          <PositionActionsDropdown position={p} onRefresh={onRefresh} />
+          <PositionActionsDropdown
+            position={p}
+            busyAction={busyAction}
+            outcome={outcome}
+            runAction={runAction}
+          />
         </td>
       </tr>
 
@@ -162,7 +161,12 @@ export function PositionTableRow({
       {expanded && (
         <tr>
           <td colSpan={8} className="p-0">
-            <PositionExpandedDetails position={p} onRefresh={onRefresh} />
+            <PositionExpandedDetails
+              position={p}
+              busyAction={busyAction}
+              outcome={outcome}
+              runAction={runAction}
+            />
           </td>
         </tr>
       )}

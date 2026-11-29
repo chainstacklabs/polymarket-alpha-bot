@@ -128,8 +128,11 @@ export function WalletDropdown() {
 
   async function handleLock() {
     setProcessing(true)
+    setError(null)
     try {
       await lock()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to lock')
     } finally {
       setProcessing(false)
     }
