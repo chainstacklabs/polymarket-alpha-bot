@@ -72,9 +72,11 @@ Dashboard: http://localhost:3000 · API docs: http://localhost:8000/docs
 Run the pipeline from the dashboard, or:
 
 ```bash
-make pipeline         # LLM only for new events, new markets and unchecked pairs
+make pipeline         # reuses cached LLM replies; asks only for missing or outdated ones
 make pipeline-full    # everything from scratch (more LLM calls)
 ```
+
+Missing means new events, markets or pairs, plus earlier calls that failed (failures are never cached); outdated means verdicts from an older validation prompt.
 
 ### 5. Set up trading
 

@@ -62,3 +62,14 @@ def test_merge_with_nothing_buildable_keeps_existing(tmp_path):
     merge_and_save_portfolios([unpriced], state)
 
     assert {p["pair_id"] for p in state.get_portfolios()} == {"a"}
+
+
+def test_regenerated_pair_without_an_ask_drops_its_old_row(tmp_path):
+    state = _state(tmp_path)
+    build_and_save_portfolios([_pair("a"), _pair("b")], state)
+
+    # "a" comes back from validation, but its cover has no ask now
+    no_ask = {**_pair("a"), "cover_price_yes": None}
+    merge_and_save_portfolios([no_ask], state)
+
+    assert {p["pair_id"] for p in state.get_portfolios()} == {"b"}

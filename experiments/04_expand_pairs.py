@@ -27,8 +27,10 @@ HOW IT WORKS (mirrors expand_all_to_pairs in backend/core/steps/expand.py)
        the cover's ask_yes/ask_no; None when that side has no ask), each
        leg's Gamma liquidity, and fee fields (feesEnabled/feeSchedule, now
        really carried from step 02).
-    Production also expands every implication on every run and lets step 05's
-    cache decide what reaches the LLM, so this full expansion is the same.
+    A full production pipeline run also expands every implication and lets
+    step 05's cache decide what reaches the LLM, so this full expansion
+    matches it. The poller instead expands only around the changed group
+    (touched_group_ids).
 
 INPUT
     data/02_build_groups/<run>/groups.json

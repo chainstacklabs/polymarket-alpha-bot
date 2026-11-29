@@ -9,14 +9,19 @@ Definitions (all in $ per share pair):
                                 NO = 1 - YES best bid / NO token best ask)
     total_cost                  target_price + cover_price
     expected_fees               taker fee on buying 1 share of each leg at its
-                                ask: shares * rate * p * (1 - p) per leg
+                                ask: shares * rate * p^e * (1 - p)^e per leg
+                                (e = feeSchedule.exponent, 1 on every market
+                                seen). A non-finite fee (e.g. a "NaN" rate)
+                                gives no metrics, so no NaN is exported.
     coverage                    P(payout >= $1) = p_target + (1 - p_target) *
                                 cover_probability, with p_target taken as the
                                 target ask. cover_probability is the
                                 implication's confidence (0.98 for every
                                 "necessary" implication), so coverage is
-                                always ~0.98-1.0: it's shown for information
-                                and no longer drives tiers, filters or sorting.
+                                always ~0.98-1.0. It isn't a tier, filter or
+                                sort key itself, but it enters
+                                expected_profit, so it moves net_return (and
+                                through it the tier and sort position).
     expected_profit             coverage * $1 - total_cost - expected_fees.
                                 Conservative: a pair where both legs win pays
                                 $2, which isn't counted.
@@ -29,6 +34,8 @@ Definitions (all in $ per share pair):
 Tiers (1 best) come from what actually differs between pairs: net return
 after fees, and enough liquidity to fill. Sorting is by tier, then net return.
 """
+
+import math
 
 from core.fees import taker_fee
 
@@ -80,9 +87,11 @@ def valid_price(price: object) -> float | None:
 
 
 def min_liquidity(target: float | None, cover: float | None) -> float | None:
-    """The thinner leg's liquidity, or None if neither is known."""
-    known = [v for v in (target, cover) if v is not None]
-    return min(known) if known else None
+    """The thinner leg's liquidity, or None if either leg is unknown (the
+    pair then gets the lowest tier: no evidence the unknown leg can fill)."""
+    if target is None or cover is None:
+        return None
+    return min(target, cover)
 
 
 def compute_metrics(
@@ -93,7 +102,8 @@ def compute_metrics(
     cover_fee_market: dict | None,
     liquidity: float | None,
 ) -> dict | None:
-    """All derived portfolio fields, or None if a leg has no valid ask."""
+    """All derived portfolio fields, or None if a leg has no valid ask or
+    the fee isn't a finite number."""
     target = valid_price(target_price)
     cover = valid_price(cover_price)
     if target is None or cover is None:
@@ -106,6 +116,8 @@ def compute_metrics(
     expected_fees = taker_fee(1, target, target_fee_market or {}) + taker_fee(
         1, cover, cover_fee_market or {}
     )
+    if not math.isfinite(expected_fees):
+        return None  # e.g. a "NaN" fee rate: NaN would reach the JSON export
     coverage = target + (1 - target) * prob
     expected_profit = coverage - total_cost - expected_fees
     profit = 1.0 - total_cost - expected_fees

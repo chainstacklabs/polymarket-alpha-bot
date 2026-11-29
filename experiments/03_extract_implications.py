@@ -62,6 +62,9 @@ from typing import TypeGuard
 import httpx
 from dotenv import load_dotenv
 
+# Before the settings below read the environment (existing variables win)
+load_dotenv(Path(__file__).parent.parent / ".env")
+
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
@@ -525,7 +528,6 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    load_dotenv(Path(__file__).parent.parent / ".env")
     in_folder = find_run(args.run)
     groups = json.loads((in_folder / "groups.json").read_text(encoding="utf-8"))
     targets = groups[: args.limit] if args.limit else groups

@@ -9,7 +9,8 @@ with the live price path:
     total_cost      = target ask + cover ask
     expected_fees   = taker fee on 1 share of each leg at its ask
     coverage        = p_target + (1 - p_target) * cover_probability
-                      (informational: ~0.98-1.0 for every pair)
+                      (~0.98-1.0 for every pair; not a tier or sort key
+                      itself, but it moves expected_profit and net_return)
     expected_profit = coverage - total_cost - expected_fees
     net_return      = expected_profit / total_cost
 
@@ -97,7 +98,7 @@ def build_portfolios(
             liquidity,
         )
         if metrics is None:
-            no_ask += 1  # a leg can't be bought right now
+            no_ask += 1  # a leg can't be bought right now (or fee not finite)
             continue
         if metrics["total_cost"] > max_cost:
             continue
@@ -216,7 +217,8 @@ def compute_summary(portfolios: list[dict]) -> dict:
         "avg_expected_profit": round(avg_profit, 4),
         "avg_cost": round(avg_cost, 4),
         "profitable_count": profitable_count,
-        "best_net_return": portfolios[0].get("net_return", 0.0),
+        # Rows sort by tier first, so the best return can be anywhere
+        "best_net_return": max(p.get("net_return", 0.0) for p in portfolios),
     }
 
 
@@ -270,7 +272,9 @@ def merge_and_save_portfolios(
     of the portfolios come from the last pipeline run and are kept, except
     those superseded by a fresh pair, those that fail the price-independent
     checks, those whose verdict is no longer current (`valid_pair_ids`), and
-    those using a market that left its event (`dropped_market_ids`).
+    those using a market that left its event (`dropped_market_ids`), and
+    those whose pair came back in `new_validated_pairs` but built no
+    portfolio (a leg has no ask now): their saved prices are stale.
 
     Args:
         new_validated_pairs: Pairs validated in this run (with prices)
@@ -284,12 +288,13 @@ def merge_and_save_portfolios(
         Tuple of (all portfolios, summary over all of them)
     """
     new_portfolios, _ = build_portfolios(new_validated_pairs, max_cost)
-    new_ids = {p["pair_id"] for p in new_portfolios}
+    # Repriced now: superseded by a new portfolio, or dropped with no ask
+    repriced_ids = {p["pair_id"] for p in new_validated_pairs}
     dropped = dropped_market_ids or set()
     existing = [
         p
         for p in state.get_portfolios()
-        if p.get("pair_id") not in new_ids
+        if p.get("pair_id") not in repriced_ids
         and p.get("target_market_id") not in dropped
         and p.get("cover_market_id") not in dropped
         and (valid_pair_ids is None or p.get("pair_id") in valid_pair_ids)

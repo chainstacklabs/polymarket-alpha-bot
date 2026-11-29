@@ -19,10 +19,12 @@ HOW A HEDGE WORKS
 
     coverage        = p_target + (1 - p_target) x cover_probability
                     = 0.80 + 0.20 x 0.98 = 0.996  (p_target = target ask;
-                      informational, ~0.98-1.0 for every pair)
+                      ~0.98-1.0 for every pair; not a tier or sort key itself,
+                      but it moves expected_profit and net_return)
     expected_fees   = taker fee on 1 share per leg at its ask:
-                      rate x price x (1 - price) per fee-bearing leg, from the
-                      feesEnabled/feeSchedule fields step 04 carries
+                      rate x price^e x (1 - price)^e per fee-bearing leg
+                      (e = feeSchedule.exponent, 1 on every market seen), from
+                      the feesEnabled/feeSchedule fields step 04 carries
     expected_profit = coverage - total_cost - expected_fees = +$0.046 (no fees)
     profit          = 1 - total_cost - expected_fees (if the hedge holds)
     net_return      = expected_profit / total_cost = 4.8%
@@ -153,9 +155,11 @@ def valid_price(price: object) -> float | None:
 
 
 def min_liquidity(target: float | None, cover: float | None) -> float | None:
-    """The thinner leg's liquidity, or None if neither is known."""
-    known = [v for v in (target, cover) if v is not None]
-    return min(known) if known else None
+    """The thinner leg's liquidity, or None if either leg is unknown (the
+    pair then gets the lowest tier: no evidence the unknown leg can fill)."""
+    if target is None or cover is None:
+        return None
+    return min(target, cover)
 
 
 def compute_metrics(
@@ -166,7 +170,8 @@ def compute_metrics(
     cover_fee_market: dict | None,
     liquidity: float | None,
 ) -> dict | None:
-    """All derived portfolio fields, or None if a leg has no valid ask."""
+    """All derived portfolio fields, or None if a leg has no valid ask or
+    the fee isn't a finite number."""
     target = valid_price(target_price)
     cover = valid_price(cover_price)
     if target is None or cover is None:
@@ -177,6 +182,8 @@ def compute_metrics(
     expected_fees = taker_fee(1, target, target_fee_market or {}) + taker_fee(
         1, cover, cover_fee_market or {}
     )
+    if not math.isfinite(expected_fees):
+        return None  # e.g. a "NaN" fee rate: NaN would reach the JSON output
     coverage = target + (1 - target) * prob
     expected_profit = coverage - total_cost - expected_fees
     profit = 1.0 - total_cost - expected_fees
@@ -233,7 +240,7 @@ def build_portfolios(
             liquidity,
         )
         if metrics is None:
-            no_ask += 1  # a leg can't be bought right now
+            no_ask += 1  # a leg can't be bought right now (or fee not finite)
             continue
         if metrics["total_cost"] > max_cost:
             continue
@@ -324,7 +331,8 @@ def compute_summary(portfolios: list[dict]) -> dict:
         "avg_expected_profit": round(sum(p["expected_profit"] for p in portfolios) / n, 4),
         "avg_cost": round(sum(p["total_cost"] for p in portfolios) / n, 4),
         "profitable_count": sum(1 for p in portfolios if p["expected_profit"] > 0.001),
-        "best_net_return": portfolios[0].get("net_return", 0.0),
+        # Rows sort by tier first, so the best return can be anywhere
+        "best_net_return": max(p.get("net_return", 0.0) for p in portfolios),
     }
 
 
