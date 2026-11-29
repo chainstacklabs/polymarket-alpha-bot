@@ -208,6 +208,75 @@ def test_disconnect_staleness_reaches_portfolio_clients(aggregator):
     assert aggregator._changed_markets == {"m"}  # next batch sends stale=True
 
 
+def test_portfolio_clients_see_prices_go_stale_and_recover(monkeypatch, tmp_path):
+    from server.routers import portfolio_prices as pp
+
+    class Resolver:
+        tokens = {"t": ["ty", "tn"], "c": ["cy", "cn"]}
+
+        def get_tokens_for_market(self, market_id):
+            return self.tokens.get(market_id, [])
+
+        def get_token_metadata(self, token_id):
+            return {"market_id": token_id[0], "event_id": "e", "question": "Q?"}
+
+        def get_all_market_tokens(self):
+            return dict(self.tokens)
+
+    class Client:
+        def __init__(self):
+            self.sent = []
+
+        async def send_json(self, message):
+            self.sent.append(message)
+
+    monkeypatch.setattr(pa_module, "token_resolver", Resolver())
+    monkeypatch.setattr(ps_module, "LIVE_DIR", tmp_path)
+    _write(tmp_path, [_portfolio("a", "t", "c")])
+    service = PortfolioService()
+    service.update_prices({})  # clients already have this file
+    monkeypatch.setattr(pp, "portfolio_service", service)
+    client = Client()
+    monkeypatch.setattr(pp.manager, "clients", {client: pp.ClientState(client)})
+    agg = PriceAggregationService()
+
+    async def batch(*events):
+        # What the aggregator's batch loop hands its callbacks
+        for event in events:
+            await agg._process_price_event(event)
+        changed, agg._changed_markets = agg._changed_markets, set()
+        await pp.on_price_update(
+            {m: agg._with_staleness(agg._market_prices[m]) for m in changed}
+        )
+        return [p["prices_live"] for msg in client.sent[-1:] for p in msg["changed"]]
+
+    now = datetime.now(timezone.utc)
+    books = [
+        {"token_id": tok, "bid": 0.4, "ask": 0.42, "timestamp": now}
+        for tok in ("ty", "cy")
+    ]
+    assert asyncio.run(batch(*books)) == [True]
+    sent = len(client.sent)
+    # A dropped connection changes no price, but clients must hear of it
+    assert asyncio.run(batch({"type": "disconnected", "token_ids": ["ty"]})) == [False]
+    assert len(client.sent) == sent + 1
+    assert asyncio.run(batch(books[0])) == [True]  # fresh snapshot after reconnect
+
+
+def test_rest_portfolios_say_whether_their_prices_are_live():
+    ports = [_portfolio("a", "t1", "c1"), _portfolio("b", "t2", "c2")]
+    out = recalculate_portfolios_with_live_prices(
+        ports,
+        {
+            "t1": _quote(yes_ask=0.3),
+            "c1": _quote(no_ask=0.3),
+            "t2": _quote(yes_ask=0.3),
+            "c2": _quote(no_ask=0.3, stale=True),
+        },
+    )
+    assert {p["pair_id"]: p["prices_live"] for p in out} == {"a": True, "b": False}
+
+
 def test_disconnected_token_book_is_not_used_for_quotes(aggregator):
     now = datetime.now(timezone.utc)
     asyncio.run(
@@ -360,6 +429,22 @@ def test_unreadable_portfolios_keep_the_last_subscriptions(monkeypatch, tmp_path
     resolver = _subscribed_resolver()
     asyncio.run(resolver.refresh())
     assert resolver.get_all_market_tokens() == {"m": ["t1", "t2"]}
+    assert resolver.should_refresh()  # the failed read is retried
+
+
+def test_corrupt_positions_keep_the_last_subscriptions(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    _write(tmp_path, [])
+    (tmp_path / "positions.json").write_text('[{"target_market_id": "m"')
+    resolver = _subscribed_resolver()
+    asyncio.run(resolver.refresh())
+    assert resolver.get_all_market_tokens() == {"m": ["t1", "t2"]}
+    assert resolver.should_refresh()
+
+    (tmp_path / "positions.json").write_text("[]")  # parsed and empty
+    asyncio.run(resolver.refresh())
+    assert resolver.get_all_market_tokens() == {}
+    assert not resolver.should_refresh()
 
 
 def test_deleting_a_source_file_triggers_one_refresh(monkeypatch, tmp_path):

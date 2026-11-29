@@ -185,13 +185,15 @@ class TokenResolver:
     async def _load_market_ids_from_portfolios(self) -> dict[str, str | None] | None:
         """Market IDs of the top portfolios -> their event (group) ID.
 
-        None if the file exists but can't be read.
+        None if the file exists but can't be read. The file's mtime is only
+        recorded after a good read, so a failed one is retried next check.
         """
         portfolios_path = LIVE_DIR / "portfolios.json"
-        self._portfolios_mtime = _mtime(portfolios_path)
+        mtime = _mtime(portfolios_path)
 
         if not portfolios_path.exists():
             logger.warning(f"portfolios.json not found at {portfolios_path}")
+            self._portfolios_mtime = mtime
             return {}
 
         try:
@@ -208,33 +210,35 @@ class TokenResolver:
             logger.info(
                 f"Loaded {len(market_events)} market IDs from portfolios.json"
             )
+            self._portfolios_mtime = mtime
             return market_events
 
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, OSError, AttributeError, TypeError) as e:
             logger.error(f"Error loading portfolios.json: {e}")
             return None
 
     def _load_market_ids_from_positions(self) -> set[str] | None:
         """Markets of recorded positions (read-only), so they stay priced.
 
-        None if they can't be read.
+        None if the file exists but can't be read or parsed (PositionStorage
+        would report a corrupt file as no positions). The mtime is recorded
+        only after a good read, as for portfolios.
         """
         positions_path = LIVE_DIR / "positions.json"
-        self._positions_mtime = _mtime(positions_path)
+        mtime = _mtime(positions_path)
         try:
-            # Imported here: core.positions imports the price service, which
-            # imports this module.
-            from core.positions.storage import PositionStorage
-
-            entries = PositionStorage(positions_path).load_all()
-        except Exception as e:
+            entries = (
+                json.loads(positions_path.read_text()) if mtime is not None else []
+            )
+            ids = set()
+            for entry in entries:
+                for side in ("target", "cover"):
+                    if market_id := entry.get(f"{side}_market_id"):
+                        ids.add(str(market_id))
+        except (json.JSONDecodeError, OSError, AttributeError, TypeError) as e:
             logger.warning(f"Could not read positions for price subscription: {e}")
             return None
-        ids = set()
-        for entry in entries:
-            for side in ("target", "cover"):
-                if market_id := entry.get(f"{side}_market_id"):
-                    ids.add(str(market_id))
+        self._positions_mtime = mtime
         return ids
 
     async def _fetch_markets(

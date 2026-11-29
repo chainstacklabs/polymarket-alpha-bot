@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from core.paths import LIVE_DIR
 from core.portfolio_metrics import portfolio_sort_key
-from server.portfolio_service import reprice_portfolio
+from server.portfolio_service import prices_live, reprice_portfolio
 from server.price_aggregation import price_aggregation
 
 router = APIRouter()
@@ -35,7 +35,8 @@ def recalculate_portfolios_with_live_prices(
 
     Each leg is priced at its live best ask (keyed by market ID); a leg with
     no fresh ask keeps its pipeline price. Cost, fees, expected profit, net
-    return and tier are recomputed with the same code as the pipeline.
+    return and tier are recomputed with the same code as the pipeline;
+    `prices_live` says whether both legs got a fresh live ask.
 
     Args:
         portfolios: Base portfolios from portfolios.json
@@ -45,7 +46,10 @@ def recalculate_portfolios_with_live_prices(
         Recalculated portfolios sorted by tier, then net return
     """
     recalculated = [
-        reprice_portfolio(portfolio, market_prices) or portfolio
+        {
+            **(reprice_portfolio(portfolio, market_prices) or portfolio),
+            "prices_live": prices_live(portfolio, market_prices),
+        }
         for portfolio in portfolios
     ]
     recalculated.sort(key=portfolio_sort_key)
