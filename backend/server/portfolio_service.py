@@ -152,7 +152,7 @@ class PortfolioService:
                 portfolios = []
 
             self._portfolios = portfolios
-            self._version = hashlib.sha1(raw).hexdigest()
+            self._version = hashlib.sha256(raw).hexdigest()
             self._apply_latest_prices()
             self._last_load = datetime.now(timezone.utc)
             self._loaded = True
