@@ -1,9 +1,10 @@
 'use client'
 
-import { useEffect, useState, useCallback, memo } from 'react'
+import { useEffect, useState, useCallback, useRef, memo } from 'react'
 import { getApiBaseUrl } from '@/config/api-config'
 import { PositionsTable } from '@/components/positions/PositionsTable'
 import { StatusIndicators } from '@/components/StatusIndicators'
+import { positionNeedsSell } from '@/components/positions/positionActions'
 
 // =============================================================================
 // INFO ICON COMPONENT
@@ -149,9 +150,13 @@ type FilterState = 'all' | 'active' | 'pending' | 'complete'
 // MAIN COMPONENT
 // =============================================================================
 
+/** Action running per position_id (exit, redeem, remove). */
+export type BusyMap = Record<string, string>
+
 export default function PositionsPage() {
   const [positions, setPositions] = useState<Position[]>([])
   const [loading, setLoading] = useState(true)
+  const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [filter, setFilter] = useState<FilterState>('all')
   const [stats, setStats] = useState({
@@ -160,29 +165,67 @@ export default function PositionsPage() {
     total_pnl: 0,
   })
 
-  const fetchPositions = useCallback(async () => {
+  // One in-flight action per position, shared by the dropdown and the
+  // expanded row. The ref guards double clicks before React re-renders.
+  const busyRef = useRef<BusyMap>({})
+  const [busy, setBusy] = useState<BusyMap>({})
+
+  const beginAction = useCallback((positionId: string, action: string) => {
+    if (busyRef.current[positionId]) return false
+    busyRef.current = { ...busyRef.current, [positionId]: action }
+    setBusy(busyRef.current)
+    return true
+  }, [])
+
+  const endAction = useCallback((positionId: string) => {
+    const next = { ...busyRef.current }
+    delete next[positionId]
+    busyRef.current = next
+    setBusy(next)
+  }, [])
+
+  // Polls can overlap (slow backend) and resolve out of order: drop a tick
+  // while one is running, and apply only the newest response.
+  const inFlightRef = useRef(false)
+  const requestSeqRef = useRef(0)
+  const appliedSeqRef = useRef(0)
+
+  const fetchPositions = useCallback(async (fromPoll = false) => {
+    if (fromPoll && inFlightRef.current) return
+    const seq = ++requestSeqRef.current
+    inFlightRef.current = true
     try {
-      setError(null)
       const res = await fetch(`${getApiBaseUrl()}/positions`)
-      if (!res.ok) throw new Error('Failed to fetch positions')
+      if (!res.ok) throw new Error(`Failed to fetch positions (${res.status})`)
       const data: PositionsResponse = await res.json()
+      if (seq < appliedSeqRef.current) return
+      appliedSeqRef.current = seq
       setPositions(data.positions || [])
       setStats({
         count: data.count,
         active_count: data.active_count,
         total_pnl: data.total_pnl,
       })
+      setLoaded(true)
+      setError(null)
     } catch (e) {
+      if (seq < appliedSeqRef.current) return
+      // Keep the last table on screen; the error shows as a banner.
       setError(e instanceof Error ? e.message : 'Failed to fetch positions')
     } finally {
+      if (seq === requestSeqRef.current) inFlightRef.current = false
       setLoading(false)
     }
   }, [])
 
+  const refresh = useCallback(() => {
+    fetchPositions()
+  }, [fetchPositions])
+
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- async fetch: state is set after the await, not during the effect
     fetchPositions()
-    const interval = setInterval(fetchPositions, 5000)
+    const interval = setInterval(() => fetchPositions(true), 5000)
     return () => clearInterval(interval)
   }, [fetchPositions])
 
@@ -204,15 +247,7 @@ export default function PositionsPage() {
   )
 
   // Count issues
-  const issueCount = positions.filter(
-    (p) =>
-      (!p.target_clob_filled &&
-        !p.target_clob_order_id &&
-        p.target_unwanted_balance > 0.01) ||
-      (!p.cover_clob_filled &&
-        !p.cover_clob_order_id &&
-        p.cover_unwanted_balance > 0.01)
-  ).length
+  const issueCount = positions.filter(positionNeedsSell).length
 
   return (
     <div className="flex flex-col h-full gap-4 animate-fade-in">
@@ -288,6 +323,16 @@ export default function PositionsPage() {
         </span>
       </div>
 
+      {/* Non-blocking error: the last loaded table stays usable */}
+      {error && loaded && (
+        <div className="flex items-center justify-between gap-3 px-3 py-1.5 rounded border border-rose/25 bg-rose/10 text-xs text-rose">
+          <span>{error} — showing the last loaded data.</span>
+          <button onClick={refresh} className="text-cyan hover:underline">
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* Content */}
       {loading ? (
         <div className="flex-1 flex items-center justify-center">
@@ -298,11 +343,11 @@ export default function PositionsPage() {
             </span>
           </div>
         </div>
-      ) : error ? (
+      ) : error && !loaded ? (
         <div className="flex-1 flex flex-col items-center justify-center border border-border rounded-lg bg-surface">
           <p className="text-sm text-rose mb-2">{error}</p>
           <button
-            onClick={fetchPositions}
+            onClick={refresh}
             className="text-sm text-cyan hover:underline"
           >
             Try again
@@ -328,7 +373,13 @@ export default function PositionsPage() {
           </button>
         </div>
       ) : (
-        <PositionsTable positions={sorted} onRefresh={fetchPositions} />
+        <PositionsTable
+          positions={sorted}
+          onRefresh={refresh}
+          busy={busy}
+          onBeginAction={beginAction}
+          onEndAction={endAction}
+        />
       )}
     </div>
   )
