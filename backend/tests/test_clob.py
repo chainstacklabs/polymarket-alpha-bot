@@ -193,7 +193,17 @@ def _order(status: str, matched: str, price: str = "0.45") -> MagicMock:
     o.status = status
     o.size_matched = Decimal(matched)
     o.price = Decimal(price)
+    o.id = "0xdelayed"
+    o.asset_id = "tok"
+    o.associate_trades = ["t1"]
     return o
+
+
+def _trades(client, shares: float, price: float) -> None:
+    """The delayed order's trade records: one maker filled at `price`."""
+    maker = MagicMock(asset_id="tok", price=price, matched_amount=shares)
+    trade = MagicMock(taker_order_id="0xdelayed", maker_orders=[maker])
+    client.list_account_trades.return_value = [MagicMock(items=[trade])]
 
 
 def _no_wait(monkeypatch, timeout: float = 15.0):
@@ -214,12 +224,26 @@ def test_delayed_order_is_polled_for_its_fill(monkeypatch):
         _order("DELAYED", "0"),
         _order("MATCHED", "5"),
     ]
+    _trades(client, 5.0, 0.5)
     r = sell_via_clob(client, "tok", 5.0, 0.5, tick_size=0.01)
     assert client.get_order.call_args.kwargs == {"order_id": "0xdelayed"}
     assert r.filled == 5.0
-    assert r.proceeds == 2.25  # 5 x the order's 0.45 floor: a lower bound
+    assert r.proceeds == 2.5  # 5 x the 0.50 it filled at, not the 0.45 floor
     assert r.pending is False and r.error is None
     assert r.status == "matched"
+
+
+def test_matched_order_with_unreadable_trades_stays_pending(monkeypatch):
+    # The 0.45 floor is only a lower bound on what it sold for: don't book it.
+    _no_wait(monkeypatch, timeout=0.0)
+    client = _client()
+    client.place_market_order.return_value = _delayed()
+    client.get_order.return_value = _order("MATCHED", "5")
+    client.list_account_trades.side_effect = RuntimeError("data api down")
+    r = sell_via_clob(client, "tok", 5.0, 0.5, tick_size=0.01)
+    assert r.pending is True
+    assert r.order_id == "0xdelayed"
+    assert r.filled == 0.0 and r.proceeds == 0.0
 
 
 def test_delayed_order_still_open_is_pending_not_unfilled(monkeypatch):

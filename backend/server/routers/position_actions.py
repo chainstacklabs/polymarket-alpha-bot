@@ -5,6 +5,7 @@ One action at a time per position: a second one while the first runs gets
 relayer batches of one deposit wallet never overlap.
 """
 
+import asyncio
 from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
@@ -46,6 +47,9 @@ async def _exclusive(position_id: str):
             detail="Another action is running on this position; try again when it finishes",
         )
     async with lock, wallet_lock():
+        # Sells that settled after they were reported pending: book them
+        # first, so the action sees this position's real shares.
+        await asyncio.to_thread(get_manager().reconcile_pending_sells, position_id)
         yield
 
 

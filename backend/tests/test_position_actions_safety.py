@@ -145,7 +145,13 @@ def test_pending_sell_changes_nothing_and_says_so(tmp_path):
         result = _run(pm.sell_position_tokens("pos1", "target", "unwanted"), _client())
     assert result.pending is True and result.order_status == "delayed"
     assert result.success is False
-    assert storage.get("pos1") == before
+    after = storage.get("pos1")
+    # Nothing booked yet; the order is kept so its fill can be booked later.
+    assert after.pop("pending_sells") == [
+        {"order_id": "0xd", "side": "target", "role": "unwanted"}
+    ]
+    before.pop("pending_sells")
+    assert after == before
 
 
 # ── merge ───────────────────────────────────────────────────────────────

@@ -102,6 +102,15 @@ def _leg_warning(side: str, leg) -> Optional[str]:
     return f"{side} CLOB sell failed: {leg.error}"
 
 
+def _pending_sells(result) -> list[dict]:
+    """Unwanted-side sells accepted but not settled yet, to book later."""
+    return [
+        {"order_id": leg.clob_order_id, "side": side, "role": "unwanted"}
+        for side, leg in (("target", result.target), ("cover", result.cover))
+        if leg.split_tx and leg.clob_pending and leg.clob_order_id
+    ]
+
+
 def _record_position(req: BuyPairRequest, result) -> None:
     """Record the position for every leg whose split went through."""
     from datetime import datetime
@@ -144,6 +153,7 @@ def _record_position(req: BuyPairRequest, result) -> None:
         cover_sell_proceeds=cover.clob_proceeds,
         **_leg_shares("target", target),
         **_leg_shares("cover", cover),
+        pending_sells=_pending_sells(result),
     )
     PositionStorage().add(entry)
     logger.info(f"Recorded position: {entry.position_id} for pair {req.pair_id}")

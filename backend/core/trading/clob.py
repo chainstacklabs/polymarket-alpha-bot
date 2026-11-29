@@ -144,33 +144,78 @@ def matched_gross(client, order) -> Optional[float]:
     return total
 
 
-def _await_delayed_fill(client, order_id: str) -> Optional[tuple[float, float, str, bool]]:
-    """Poll a delayed order until it settles: (shares, gross pUSD, status, estimated).
+def _settled_fill(client, order_id: str) -> Optional[tuple[float, float, str]]:
+    """One look at an order: (shares, gross pUSD, status) once it settled.
 
-    None if it is still unsettled (or not visible) after
-    DELAYED_FILL_TIMEOUT_S. The gross comes from the order's trades; if they
-    can't be read it is shares x the order's floor price, a lower bound
-    (estimated=True).
+    None while it is live/delayed or not visible yet, and also when it
+    matched but its trades can't be read: the order's floor price is only a
+    lower bound, so the fill stays unresolved rather than booked at it.
+    """
+    try:
+        order = client.get_order(order_id=order_id)
+    except Exception as e:
+        # 404: not visible yet (polymarket-client >= 0.20.1 raises it).
+        if getattr(e, "status", None) != 404:
+            logger.warning(f"Order {order_id} lookup failed: {e}")
+        return None
+    status = _order_status(order.status)
+    if status in ("LIVE", "DELAYED"):
+        return None
+    shares = float(order.size_matched)
+    if shares <= 0:
+        return 0.0, 0.0, status.lower()
+    gross = matched_gross(client, order)
+    if gross is None:
+        logger.warning(f"Order {order_id} matched but its trades can't be read yet")
+        return None
+    return shares, gross, status.lower()
+
+
+def _await_delayed_fill(client, order_id: str) -> Optional[tuple[float, float, str]]:
+    """Poll a delayed order until it settles: (shares, gross pUSD, status).
+
+    None if it is still unresolved after DELAYED_FILL_TIMEOUT_S (see
+    `_settled_fill`).
     """
     deadline = time.monotonic() + DELAYED_FILL_TIMEOUT_S
     while True:
-        try:
-            order = client.get_order(order_id=order_id)
-        except Exception as e:
-            # 404: not visible yet (polymarket-client >= 0.20.1 raises it).
-            if getattr(e, "status", None) != 404:
-                logger.warning(f"Order {order_id} lookup failed: {e}")
-        else:
-            status = _order_status(order.status)
-            if status not in ("LIVE", "DELAYED"):
-                shares = float(order.size_matched)
-                gross = matched_gross(client, order) if shares > 0 else 0.0
-                if gross is None:
-                    return shares, shares * float(order.price), status.lower(), True
-                return shares, gross, status.lower(), False
+        fill = _settled_fill(client, order_id)
+        if fill is not None:
+            return fill
         if time.monotonic() >= deadline:
             return None
         _sleep(DELAYED_FILL_POLL_S)
+
+
+def _net_proceeds(shares: float, gross: float, fee_market: Optional[dict]) -> float:
+    fee = taker_fee(shares, gross / shares, fee_market or {})
+    return round(gross - fee, 6)
+
+
+def resolve_order(
+    client, order_id: str, fee_market: Optional[dict] = None
+) -> Optional[ClobSell]:
+    """What a sell reported pending ended as, or None if still unresolved.
+
+    One lookup (blocking). An order that ended without a fill comes back
+    with filled=0 and an error.
+    """
+    fill = _settled_fill(client, order_id)
+    if fill is None:
+        return None
+    shares, gross, status = fill
+    if shares <= 0:
+        return ClobSell(
+            order_id=order_id,
+            status=status,
+            error=f"Order {order_id} ended {status} without a fill",
+        )
+    return ClobSell(
+        order_id=order_id,
+        filled=shares,
+        proceeds=_net_proceeds(shares, gross, fee_market),
+        status=status,
+    )
 
 
 def sell_via_clob(
@@ -238,30 +283,25 @@ def sell_via_clob(
             if fill is None:
                 msg = (
                     f"Order {order_id} was accepted ({status or 'no status'}) "
-                    "but its fill isn't known yet; balances will show it shortly"
+                    "but its fill isn't known yet; it is booked once it settles"
                 )
                 logger.warning(f"CLOB sell pending: {msg}")
                 return ClobSell(
                     order_id=order_id, error=msg, pending=True, status=status
                 )
-            filled, gross, status, estimated = fill
+            filled, gross, status = fill
             logger.info(
                 f"Delayed order {order_id} settled {status}: {filled} shares, "
-                + (
-                    f">= {gross:.4f} pUSD before fees (order floor)"
-                    if estimated
-                    else f"{gross:.4f} pUSD before fees (from its trades)"
-                )
+                f"{gross:.4f} pUSD before fees (from its trades)"
             )
             if filled <= 0:
                 msg = f"Order {order_id} ended {status} without a fill"
                 logger.error(f"CLOB sell unfilled: {msg}")
                 return ClobSell(order_id=order_id, error=msg, status=status)
-        fee = taker_fee(filled, gross / filled, fee_market or {})
-        proceeds = round(gross - fee, 6)
+        proceeds = _net_proceeds(filled, gross, fee_market)
         logger.info(
             f"CLOB sigtype-3 sell (min_price={min_price}): {order_id} "
-            f"filled={filled} proceeds={proceeds} (fee {fee:.4f})"
+            f"filled={filled} proceeds={proceeds} (fee {gross - proceeds:.4f})"
         )
         if filled < amount:
             logger.warning(

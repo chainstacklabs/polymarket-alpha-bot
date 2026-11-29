@@ -281,7 +281,7 @@ def test_pending_sell_is_reported_as_pending(monkeypatch, tmp_path):
     from core.trading.clob import ClobSell
 
     ex, _ = _executor(MARKETS)
-    http, _ = _app(monkeypatch, tmp_path, ex)
+    http, store = _app(monkeypatch, tmp_path, ex)
     pending = ClobSell(
         order_id="0xd", pending=True, status="delayed", error="not known yet"
     )
@@ -295,6 +295,12 @@ def test_pending_sell_is_reported_as_pending(monkeypatch, tmp_path):
     assert body["target"]["clob_filled"] is False
     assert any("CLOB sell pending" in w for w in body["warnings"])
     assert not any("You hold both" in w for w in body["warnings"])
+    # Kept so the fill is booked once it settles (reconcile_pending_sells).
+    [entry] = store.load_all()
+    assert entry["pending_sells"] == [
+        {"order_id": "0xd", "side": "target", "role": "unwanted"},
+        {"order_id": "0xd", "side": "cover", "role": "unwanted"},
+    ]
 
 
 def test_second_buy_while_one_runs_is_409(monkeypatch, tmp_path):

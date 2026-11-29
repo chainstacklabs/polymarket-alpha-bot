@@ -2,7 +2,7 @@
 
 import json
 import threading
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
 from loguru import logger
@@ -84,6 +84,9 @@ class PositionEntry:
     # None = not known yet (shown everywhere; decided again on each listing,
     # from receipts read once per server run).
     wallet: Optional[str] = None
+    # Sells the exchange accepted whose fill wasn't known yet ("delayed"):
+    # {"order_id", "side", "role"}. Booked once by `settle_pending_sell`.
+    pending_sells: list[dict] = field(default_factory=list)
 
 
 class PositionStorage:
@@ -290,6 +293,78 @@ class PositionStorage:
                     p[key] = round(p[key] + amount, 6)
                     self.save_all(positions)
                     return True
+            return False
+
+    def add_pending_sell(
+        self, position_id: str, side: str, role: str, order_id: str
+    ) -> bool:
+        """Remember a sell whose fill isn't known yet, to book it later."""
+        with _storage_lock:
+            positions = self.load_all()
+            for p in positions:
+                if p.get("position_id") == position_id:
+                    pending = p.setdefault("pending_sells", [])
+                    if all(x["order_id"] != order_id for x in pending):
+                        pending.append(
+                            {"order_id": order_id, "side": side, "role": role}
+                        )
+                        self.save_all(positions)
+                    return True
+            return False
+
+    def pending_sells(
+        self, position_id: Optional[str] = None
+    ) -> list[tuple[str, dict]]:
+        """(position_id, pending sell) for one position, or all of them."""
+        return [
+            (p["position_id"], dict(x))
+            for p in self.load_all()
+            if position_id in (None, p.get("position_id"))
+            for x in p.get("pending_sells") or []
+        ]
+
+    def settle_pending_sell(
+        self, position_id: str, order_id: str, filled: float, proceeds: float
+    ) -> bool:
+        """Book a pending sell's outcome and forget it, in one write.
+
+        A fill lowers the leg's share count and adds its proceeds (unwanted
+        side: sale proceeds, as at buy time; wanted: realized). An order that
+        ended unfilled changes nothing else. False if it was already booked,
+        so each fill counts once.
+        """
+        with _storage_lock:
+            positions = self.load_all()
+            for p in positions:
+                if p.get("position_id") != position_id:
+                    continue
+                pending = p.get("pending_sells") or []
+                item = next((x for x in pending if x["order_id"] == order_id), None)
+                if item is None:
+                    return False
+                pending.remove(item)
+                side, role = item["side"], item["role"]
+                if filled > 0:
+                    if role == "unwanted":
+                        p[f"{side}_clob_order_id"] = order_id
+                        p[f"{side}_clob_filled"] = True
+                        if p.get(f"{side}_sell_proceeds") is not None:
+                            p[f"{side}_sell_proceeds"] = round(
+                                p[f"{side}_sell_proceeds"] + proceeds, 6
+                            )
+                    else:
+                        p["realized_proceeds"] = round(
+                            p.get("realized_proceeds", 0.0) + proceeds, 4
+                        )
+                    key = f"{side}_{role}_shares"
+                    if p.get(key) is not None:
+                        p[key] = round(max(p[key] - filled, 0.0), 6)
+                self.save_all(positions)
+                logger.info(
+                    f"Settled pending sell {order_id} for {position_id} "
+                    f"({side} {role}): {filled} shares, ${proceeds:.4f}"
+                )
+                return True
             return False
 
     def delete(self, position_id: str) -> bool:

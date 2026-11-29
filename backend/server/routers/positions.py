@@ -1,5 +1,7 @@
 """Positions API endpoints - track and manage entered portfolio pairs."""
 
+import asyncio
+import time
 from dataclasses import asdict
 from typing import Optional
 
@@ -116,6 +118,29 @@ class PositionsListResponse(BaseModel):
 # =============================================================================
 
 
+# The page polls every 5 s; each check builds an authenticated client.
+RECONCILE_EVERY_S = 15.0
+_last_reconcile = 0.0
+
+
+async def _reconcile_pending_sells() -> None:
+    """Book sells that settled after they were reported pending (needs the
+    unlocked wallet to look orders up). A failure only delays it."""
+    global _last_reconcile
+    if not get_storage().pending_sells():
+        return
+    if time.monotonic() - _last_reconcile < RECONCILE_EVERY_S:
+        return
+    _last_reconcile = time.monotonic()
+    from core.positions.manager import PositionManager
+
+    manager = PositionManager(get_wallet_manager(), get_storage(), get_service())
+    try:
+        await asyncio.to_thread(manager.reconcile_pending_sells)
+    except Exception as e:
+        logger.warning(f"Pending sell reconcile failed: {e}")
+
+
 @router.get("", response_model=PositionsListResponse)
 async def list_positions(state: Optional[str] = None):
     """
@@ -124,6 +149,7 @@ async def list_positions(state: Optional[str] = None):
     Optional filter by state: active, pending, partial, complete
     """
     service = get_service()
+    await _reconcile_pending_sells()
 
     try:
         positions = service.get_all_live()
