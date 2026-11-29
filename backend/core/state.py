@@ -770,6 +770,11 @@ class PipelineState:
         )
         self.conn.commit()
 
+    def delete_metadata(self, key: str) -> None:
+        """Remove a metadata value (no-op if absent)."""
+        self.conn.execute("DELETE FROM metadata WHERE key = ?", (key,))
+        self.conn.commit()
+
     # =========================================================================
     # STATE OPERATIONS
     # =========================================================================

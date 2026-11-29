@@ -201,3 +201,84 @@ def test_export_lists_only_active_groups(live, monkeypatch):
     _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
     groups = json.loads((live / "groups.json").read_text())["groups"]
     assert [g["group_id"] for g in groups] == ["C"]
+
+
+def test_interrupted_processing_is_finished_on_retry(live, monkeypatch):
+    _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    _process(live, monkeypatch, _event("H", "Held", ["h1"]), Scripted())
+
+    async def crash(*args, **kwargs):
+        raise RuntimeError("killed mid-merge")
+
+    real = incremental._expand_validate_merge
+    monkeypatch.setattr(incremental, "_expand_validate_merge", crash)
+    with pytest.raises(RuntimeError):
+        _process(live, monkeypatch, _event("C", "Called", ["c1", "c2"]), Scripted())
+    monkeypatch.setattr(incremental, "_expand_validate_merge", real)
+
+    # The group already lists c2, but its processing never finished
+    retried = _process(
+        live, monkeypatch, _event("C", "Called", ["c1", "c2"]), Scripted()
+    )
+    assert retried["case"] == "A"
+    assert _pairs(live) == {("h1", "c1"), ("h1", "c2")}
+    again = _process(live, monkeypatch, _event("C", "Called", ["c1", "c2"]), Scripted())
+    assert again == {"skipped": True, "reason": "unchanged"}
+
+
+def test_seen_events_leave_out_unfinished_groups(live, monkeypatch):
+    state = PipelineState(db_path=live / "state.db")
+    state.add_groups(
+        [
+            {"group_id": g, "title": g, "markets": [{"id": f"{g}1"}]}
+            for g in ("done", "no_impl", "pending")
+        ]
+    )
+    state.add_implications([{"group_id": "done"}, {"group_id": "pending"}], "m")
+    state.set_metadata(incremental.pending_key("pending"), "1")
+    state.close()
+    monkeypatch.setattr(
+        market_poller, "load_state", lambda: PipelineState(db_path=live / "state.db")
+    )
+    assert market_poller._load_seen_events() == {"done": {"done1"}}
+
+
+def _empty_book(event):
+    for m in event["markets"]:
+        m["bestBid"] = m["bestAsk"] = None
+    return event
+
+
+def test_tracked_event_without_a_book_retires_its_portfolios(live, monkeypatch):
+    _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    _process(live, monkeypatch, _event("H", "Held", ["h1"]), Scripted())
+    assert _pairs(live) == {("h1", "c1")}
+
+    emptied = _empty_book(_event("C", "Called", ["c1"]))
+    found = market_poller.find_candidate_events([emptied], {"C": {"c1"}})
+    assert [(eid, sig) for eid, sig, _ in found] == [("C", set())]
+    assert market_poller.find_candidate_events([emptied], {"C": set()}) == []
+    assert market_poller.find_candidate_events([emptied], {}) == []  # never tracked
+
+    retired = _process(live, monkeypatch, emptied, Scripted())
+    assert retired["case"] == "retired"
+    assert _pairs(live) == set()
+    groups = json.loads((live / "groups.json").read_text())["groups"]
+    assert [g["group_id"] for g in groups] == ["H"]
+    again = _process(live, monkeypatch, emptied, Scripted())
+    assert again == {"skipped": True, "reason": "insufficient_markets"}
+
+    # The book comes back: the group is active again with its portfolio
+    back = _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    assert back["case"] == "A"
+    assert _pairs(live) == {("h1", "c1")}
+
+
+def test_insufficient_markets_is_remembered(monkeypatch):
+    monkeypatch.setattr(
+        market_poller,
+        "process_new_event_sync",
+        lambda e: {"skipped": True, "reason": "insufficient_markets"},
+    )
+    service = market_poller.MarketPollingService()
+    assert asyncio.run(service._process_event({"id": "E"})) is True
