@@ -57,6 +57,7 @@ export interface UsePortfolioPricesResult {
 }
 
 import { getPortfolioWsUrl, getApiBaseUrl } from '@/config/api-config'
+import { netReturn } from '@/config/tier-config'
 
 // =============================================================================
 // CONSTANTS
@@ -310,7 +311,9 @@ export function usePortfolioPrices(
                 // Merge and re-sort
                 const merged = Array.from(portfolioMapRef.current.values())
                 merged.sort((a, b) =>
-                  a.tier !== b.tier ? a.tier - b.tier : b.coverage - a.coverage
+                  a.tier !== b.tier
+                    ? a.tier - b.tier
+                    : netReturn(b) - netReturn(a)
                 )
 
                 // Portfolio data update is urgent

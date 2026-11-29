@@ -30,7 +30,7 @@ const COLUMN_HINTS: Record<string, ColumnHint> = {
     title: 'Watchlist',
     beginner:
       'Click the star to track strategies you want to monitor. Pinned items stay at the top.',
-    pro: 'Persisted to localStorage, sorted by coverage within pinned group.',
+    pro: 'Persisted to localStorage, sorted by net return within the pinned group.',
   },
   target: {
     title: 'Main bet',

@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef, memo } from 'react'
 import Link from 'next/link'
-import { getCoverageBg } from '@/config/tier-config'
+import { getReturnBg, netReturn } from '@/config/tier-config'
 import { useWallet } from '@/hooks/useWallet'
 import { getApiBaseUrl } from '@/config/api-config'
 import type { Portfolio } from '@/types/portfolio'
@@ -133,7 +133,7 @@ export function PortfolioModal({
   // of one share of each leg
   const returnPct =
     p.total_cost > 0 ? (p.expected_profit / p.total_cost) * 100 : 0
-  const coverageBg = getCoverageBg(p.coverage)
+  const coverageBg = getReturnBg(netReturn(p))
 
   // Buy flow state
   const {

@@ -635,7 +635,8 @@ class PositionService:
         ) as client:
             for i in range(0, len(uncached), 50):
                 batch = uncached[i : i + 50]
-                params = [("id", mid) for mid in batch]
+                # Without an explicit limit keyset returns only 20 of the ids
+                params = [("id", mid) for mid in batch] + [("limit", len(batch))]
                 # Inline retry: 3 attempts with exponential backoff.
                 # Sync helper — can't use fetch_json_with_retry (async).
                 # Permanent 4xx (except 429) breaks early so we don't waste time.
