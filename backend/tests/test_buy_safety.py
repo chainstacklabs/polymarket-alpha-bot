@@ -198,6 +198,38 @@ def test_failed_split_costs_nothing():
     assert result.total_spent == 10.0
 
 
+def test_split_wait_timeout_is_unconfirmed_not_failed():
+    """The SDK's TimeoutError means the relayer hasn't decided yet: the split
+    may still go through. Keep its transaction ID and split nothing more."""
+    from polymarket.errors import TimeoutError as SdkTimeout
+
+    ex, _ = _executor(MARKETS)
+    client = _client()
+    handle = client.split_position.return_value
+    handle.transaction_id = "rtx-1"
+    handle.wait.side_effect = SdkTimeout("Timed out waiting for transaction rtx-1")
+    result = _buy(ex, client)
+    client.split_position.assert_called_once()  # the cover leg wasn't split
+    assert result.target.split_unconfirmed == "rtx-1"
+    assert "rtx-1" in result.target.error and "may still" in result.target.error
+    assert not result.cover.split_tx and "target split" in result.cover.error
+    assert result.success is False
+
+
+def test_split_that_failed_on_chain_stays_a_zero_spend_failure():
+    from polymarket.errors import TransactionFailedError
+
+    ex, _ = _executor(MARKETS)
+    client = _client()
+    client.split_position.return_value.wait.side_effect = TransactionFailedError(
+        "reverted"
+    )
+    result = _buy(ex, client)
+    assert result.target.split_unconfirmed is None
+    assert result.target.error == "Split failed: reverted"
+    assert result.total_spent == 0.0
+
+
 def test_sdk_calls_run_off_the_event_loop():
     import threading
 
@@ -281,7 +313,7 @@ def test_pending_sell_is_reported_as_pending(monkeypatch, tmp_path):
     from core.trading.clob import ClobSell
 
     ex, _ = _executor(MARKETS)
-    http, _ = _app(monkeypatch, tmp_path, ex)
+    http, store = _app(monkeypatch, tmp_path, ex)
     pending = ClobSell(
         order_id="0xd", pending=True, status="delayed", error="not known yet"
     )
@@ -295,6 +327,12 @@ def test_pending_sell_is_reported_as_pending(monkeypatch, tmp_path):
     assert body["target"]["clob_filled"] is False
     assert any("CLOB sell pending" in w for w in body["warnings"])
     assert not any("You hold both" in w for w in body["warnings"])
+    # Kept so the fill is booked once it settles (reconcile_pending_sells).
+    [entry] = store.load_all()
+    assert entry["pending_sells"] == [
+        {"order_id": "0xd", "side": "target", "role": "unwanted"},
+        {"order_id": "0xd", "side": "cover", "role": "unwanted"},
+    ]
 
 
 def test_second_buy_while_one_runs_is_409(monkeypatch, tmp_path):

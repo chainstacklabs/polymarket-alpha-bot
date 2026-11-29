@@ -193,7 +193,17 @@ def _order(status: str, matched: str, price: str = "0.45") -> MagicMock:
     o.status = status
     o.size_matched = Decimal(matched)
     o.price = Decimal(price)
+    o.id = "0xdelayed"
+    o.asset_id = "tok"
+    o.associate_trades = ["t1"]
     return o
+
+
+def _trades(client, shares: float, price: float) -> None:
+    """The delayed order's trade records: one maker filled at `price`."""
+    maker = MagicMock(asset_id="tok", price=price, matched_amount=shares)
+    trade = MagicMock(taker_order_id="0xdelayed", maker_orders=[maker])
+    client.list_account_trades.return_value = [MagicMock(items=[trade])]
 
 
 def _no_wait(monkeypatch, timeout: float = 15.0):
@@ -214,12 +224,26 @@ def test_delayed_order_is_polled_for_its_fill(monkeypatch):
         _order("DELAYED", "0"),
         _order("MATCHED", "5"),
     ]
+    _trades(client, 5.0, 0.5)
     r = sell_via_clob(client, "tok", 5.0, 0.5, tick_size=0.01)
     assert client.get_order.call_args.kwargs == {"order_id": "0xdelayed"}
     assert r.filled == 5.0
-    assert r.proceeds == 2.25  # 5 x the order's 0.45 floor: a lower bound
+    assert r.proceeds == 2.5  # 5 x the 0.50 it filled at, not the 0.45 floor
     assert r.pending is False and r.error is None
     assert r.status == "matched"
+
+
+def test_matched_order_with_unreadable_trades_stays_pending(monkeypatch):
+    # The 0.45 floor is only a lower bound on what it sold for: don't book it.
+    _no_wait(monkeypatch, timeout=0.0)
+    client = _client()
+    client.place_market_order.return_value = _delayed()
+    client.get_order.return_value = _order("MATCHED", "5")
+    client.list_account_trades.side_effect = RuntimeError("data api down")
+    r = sell_via_clob(client, "tok", 5.0, 0.5, tick_size=0.01)
+    assert r.pending is True
+    assert r.order_id == "0xdelayed"
+    assert r.filled == 0.0 and r.proceeds == 0.0
 
 
 def test_delayed_order_still_open_is_pending_not_unfilled(monkeypatch):
@@ -263,3 +287,21 @@ def test_unreadable_book_tick_defaults_to_a_cent():
     client.place_market_order.return_value = _accepted()
     sell_via_clob(client, "tok", 5.0, 0.005)
     assert client.place_market_order.call_args.kwargs["min_price"] == 0.01
+
+
+def test_live_book_tick_wins_over_a_stale_gamma_tick():
+    # Gamma still says 0.01 after the book moved to 0.001: a 0.01 floor
+    # would sit above the 0.008 bid and the sell would never fill.
+    client = _client(book_price="0.008")
+    client.get_order_book.return_value.tick_size = Decimal("0.001")
+    client.place_market_order.return_value = _accepted()
+    sell_via_clob(client, "tok", 5.0, 0.008, tick_size=0.01)
+    assert client.place_market_order.call_args.kwargs["min_price"] == 0.007
+
+
+def test_gamma_tick_used_when_the_book_tick_is_unreadable():
+    client = _client(book_price="0.005")
+    client.get_order_book.side_effect = RuntimeError("no book")
+    client.place_market_order.return_value = _accepted()
+    sell_via_clob(client, "tok", 5.0, 0.005, tick_size=0.001)
+    assert client.place_market_order.call_args.kwargs["min_price"] == 0.004

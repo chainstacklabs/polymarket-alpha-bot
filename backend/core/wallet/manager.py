@@ -198,7 +198,7 @@ class WalletManager:
             deposit_address = str(client.wallet)
             # Persist first: the wallet exists even if approvals fail, and the
             # dashboard's Approve button can retry them.
-            self.storage.set_deposit_wallet(deposit_address)
+            self.storage.set_deposit_wallet(deposit_address, owner=client.signer)
             try:
                 self._set_approvals(
                     client,
@@ -278,7 +278,7 @@ class WalletManager:
             )
         try:
             deposit_address = str(client.wallet)
-            self.storage.set_deposit_wallet(deposit_address)
+            self.storage.set_deposit_wallet(deposit_address, owner=client.signer)
             self._set_approvals(
                 client, neg_risk_adapter_approved(self._get_web3(), deposit_address)
             )
@@ -333,7 +333,9 @@ class WalletManager:
         except Exception as e:
             logger.warning(f"Could not read trading approvals for {deposit}: {e}")
             return False
-        if neg_risk_adapter_approved(self._get_web3(), deposit) is False:
+        # Not in the SDK's set; unknown (failed read) is not approved, as in
+        # _set_approvals.
+        if neg_risk_adapter_approved(self._get_web3(), deposit) is not True:
             return False
         return state.is_fully_approved
 

@@ -53,6 +53,8 @@ class TradeResultModel(BaseModel):
     # (a "delayed" order): not the same as unfilled.
     pending: bool = False
     order_status: Optional[str] = None
+    # Relayer transaction of a split not confirmed in time (may still land).
+    split_unconfirmed: Optional[str] = None
 
 
 class BuyPairResponse(BaseModel):
@@ -95,11 +97,22 @@ def _leg_shares(side: str, leg) -> dict[str, float]:
 def _leg_warning(side: str, leg) -> Optional[str]:
     if not leg.error:
         return None
+    if leg.split_unconfirmed:
+        return f"{side} split unconfirmed: {leg.error}"
     if not leg.split_tx:
         return f"{side} split failed: {leg.error}"
     if leg.clob_pending:
         return f"{side} CLOB sell pending: {leg.error}"
     return f"{side} CLOB sell failed: {leg.error}"
+
+
+def _pending_sells(result) -> list[dict]:
+    """Unwanted-side sells accepted but not settled yet, to book later."""
+    return [
+        {"order_id": leg.clob_order_id, "side": side, "role": "unwanted"}
+        for side, leg in (("target", result.target), ("cover", result.cover))
+        if leg.split_tx and leg.clob_pending and leg.clob_order_id
+    ]
 
 
 def _record_position(req: BuyPairRequest, result) -> None:
@@ -144,6 +157,7 @@ def _record_position(req: BuyPairRequest, result) -> None:
         cover_sell_proceeds=cover.clob_proceeds,
         **_leg_shares("target", target),
         **_leg_shares("cover", cover),
+        pending_sells=_pending_sells(result),
     )
     PositionStorage().add(entry)
     logger.info(f"Recorded position: {entry.position_id} for pair {req.pair_id}")
@@ -161,6 +175,7 @@ def _trade_model(leg) -> TradeResultModel:
         error=leg.error,
         pending=leg.clob_pending,
         order_status=leg.clob_status,
+        split_unconfirmed=leg.split_unconfirmed,
     )
 
 

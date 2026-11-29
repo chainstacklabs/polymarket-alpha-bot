@@ -140,6 +140,44 @@ class PositionManager:
         finally:
             close_client(client)
 
+    def reconcile_pending_sells(self, position_id: Optional[str] = None) -> int:
+        """Book sells that settled after they were reported pending.
+
+        Looks each stored pending order up once; unresolved ones stay
+        pending. Storage books each order once even if two calls overlap.
+        Returns how many were settled. Blocking (CLOB HTTP): run it in a
+        worker thread. Never raises.
+        """
+        pending = list(self.storage.pending_sells(position_id))
+        if not pending or not self.wallet.is_unlocked:
+            return 0
+        from core.trading.clob import resolve_order
+        from core.trading.secure_client import close_client, get_secure_client
+
+        client = get_secure_client(self.wallet)
+        if client is None:
+            return 0
+        settled = 0
+        try:
+            for pid, item in pending:
+                try:
+                    entry = self.storage.get(pid) or {}
+                    market_id = entry.get(f"{item['side']}_market_id") or ""
+                    sale = resolve_order(
+                        client, item["order_id"], self.service.fee_stub(market_id)
+                    )
+                    if sale is not None and self.storage.settle_pending_sell(
+                        pid, item["order_id"], sale.filled, sale.proceeds
+                    ):
+                        settled += 1
+                except Exception as e:
+                    logger.warning(f"Pending sell {item['order_id']} check failed: {e}")
+        finally:
+            close_client(client)
+        if settled:
+            self.service.invalidate_cache()
+        return settled
+
     def _start_tracking(self, position_id: str) -> Optional[str]:
         """Older positions: seed share counts and sale proceeds from balances.
 
@@ -300,6 +338,9 @@ class PositionManager:
             self.storage.add_realized_proceeds(position_id, sale.proceeds)
         if filled:
             self.storage.adjust_shares(position_id, side, token_type, -sale.filled)
+        elif sale.pending and sale.order_id:
+            # Booked by reconcile_pending_sells once it settles.
+            self.storage.add_pending_sell(position_id, side, token_type, sale.order_id)
 
         return SellResult(
             success=filled,
