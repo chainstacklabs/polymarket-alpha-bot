@@ -27,6 +27,7 @@ Caching:
     pairs are left out of this run and sent again on the next one.
 """
 
+import math
 import os
 from datetime import datetime
 from typing import Callable
@@ -496,7 +497,7 @@ HEDGE LOGIC: When target_{pair["target_position"]} loses, cover should pay out.
 
 def is_explicit_verdict(entry: object) -> bool:
     """A reply entry with a pair_id and a boolean is_valid; a positive one
-    also needs a numeric viability_score. Anything else isn't cached, so the
+    also needs a finite numeric viability_score. Anything else isn't cached, so the
     pair is retried; an explicit negative is kept even without a score."""
     if not isinstance(entry, dict) or not entry.get("pair_id"):
         return False
@@ -504,8 +505,10 @@ def is_explicit_verdict(entry: object) -> bool:
         return False
     if entry["is_valid"]:
         try:
-            float(entry.get("viability_score"))  # type: ignore[arg-type]
+            score = float(entry.get("viability_score"))  # type: ignore[arg-type]
         except (TypeError, ValueError):
+            return False
+        if not math.isfinite(score):  # "Infinity" would pass any threshold
             return False
     return True
 
