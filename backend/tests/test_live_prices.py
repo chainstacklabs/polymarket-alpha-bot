@@ -1,0 +1,368 @@
+"""Live price path: asks, fees, index after sort, reload signalling,
+staleness, token resolution and websocket liveness."""
+
+import asyncio
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from server import clob_websocket, portfolio_service as ps_module
+from server import price_aggregation as pa_module
+from server import token_resolver as tr_module
+from server.clob_websocket import ClobWebSocketClient, backoff_seconds, chunk_tokens
+from server.portfolio_service import PortfolioService, reprice_portfolio
+from server.price_aggregation import PriceAggregationService, market_quotes
+from server.routers.data import recalculate_portfolios_with_live_prices
+
+FEES = {"feesEnabled": True, "feeSchedule": {"exponent": 1, "rate": 0.05}}
+
+
+def _portfolio(pid, target_id, cover_id, target=0.5, cover=0.45, **extra):
+    p = {
+        "pair_id": pid,
+        "target_market_id": target_id,
+        "target_position": "YES",
+        "target_price": target,
+        "cover_market_id": cover_id,
+        "cover_position": "NO",
+        "cover_price": cover,
+        "cover_probability": 0.98,
+        "min_liquidity": 5000,
+        "tier": 3,
+        "net_return": 0.0,
+        "_target_fee_market": {},
+        "_cover_fee_market": {},
+    }
+    p.update(extra)
+    return p
+
+
+def _quote(yes_ask=None, no_ask=None, stale=False):
+    return {"yes_ask": yes_ask, "no_ask": no_ask, "stale": stale}
+
+
+# ── repricing ────────────────────────────────────────────────────────────
+
+
+def test_reprice_uses_asks_and_fees():
+    p = _portfolio("a", "t", "c", _target_fee_market=FEES)
+    out = reprice_portfolio(p, {"t": _quote(yes_ask=0.4), "c": _quote(no_ask=0.5)})
+    assert (out["target_price"], out["cover_price"], out["total_cost"]) == (
+        0.4,
+        0.5,
+        0.9,
+    )
+    assert out["expected_fees"] == pytest.approx(0.05 * 0.4 * 0.6, abs=1e-4)
+    assert out["profit"] == pytest.approx(0.1 - out["expected_fees"], abs=1e-4)
+
+
+def test_missing_or_stale_ask_keeps_the_last_price():
+    p = _portfolio("a", "t", "c")
+    assert reprice_portfolio(p, {"t": _quote(yes_ask=None)}) is None
+    assert reprice_portfolio(p, {"t": _quote(yes_ask=0.3, stale=True)}) is None
+    out = reprice_portfolio(p, {"t": _quote(yes_ask=0.3), "c": _quote(no_ask=None)})
+    assert (out["target_price"], out["cover_price"]) == (0.3, 0.45)
+
+
+def test_rest_endpoint_reprices_by_market_id():
+    ports = [_portfolio("a", "t1", "c1"), _portfolio("b", "t2", "c2")]
+    out = recalculate_portfolios_with_live_prices(
+        ports, {"t2": _quote(yes_ask=0.3), "c2": _quote(no_ask=0.3)}
+    )
+    assert [p["pair_id"] for p in out] == ["b", "a"]  # b now has the best return
+    assert out[0]["total_cost"] == 0.6
+
+
+# ── portfolio service ────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def service(tmp_path, monkeypatch):
+    monkeypatch.setattr(ps_module, "LIVE_DIR", tmp_path)
+    return PortfolioService()
+
+
+def _write(tmp_path, portfolios):
+    (tmp_path / "portfolios.json").write_text(json.dumps({"portfolios": portfolios}))
+
+
+def test_index_is_rebuilt_after_resort(service, tmp_path):
+    _write(tmp_path, [_portfolio("a", "ta", "ca"), _portfolio("b", "tb", "cb")])
+    service.load_portfolios()
+    service._sent_version = service._version
+
+    # "b" becomes the best and moves to the front
+    service.update_prices({"tb": _quote(yes_ask=0.3)})
+    assert [p["pair_id"] for p in service._portfolios][0] == "b"
+
+    # an update for "a"'s market must change "a", not whatever sits at its old slot
+    delta = service.update_prices({"ta": _quote(yes_ask=0.35)})
+    assert [p["pair_id"] for p in delta.changed] == ["a"]
+    assert next(p for p in service._portfolios if p["pair_id"] == "b")[
+        "target_price"
+    ] == 0.3
+
+
+def test_empty_book_does_not_break_the_batch(service, tmp_path):
+    _write(tmp_path, [_portfolio("a", "ta", "ca"), _portfolio("b", "tb", "cb")])
+    service.load_portfolios()
+    service._sent_version = service._version
+    delta = service.update_prices(
+        {
+            "ta": {"yes": None, "no": None, "yes_ask": None, "no_ask": None},
+            "tb": _quote(yes_ask=0.3),
+        }
+    )
+    assert [p["pair_id"] for p in delta.changed] == ["b"]
+
+
+def test_content_change_with_same_count_triggers_full_reload(service, tmp_path):
+    _write(tmp_path, [_portfolio("a", "ta", "ca")])
+    first = service.update_prices({})
+    assert first.full_reload  # clients haven't seen this version
+
+    _write(tmp_path, [_portfolio("z", "tz", "cz")])  # same count, new content
+    service._file_mtime = 0  # make the mtime check fire regardless of fs speed
+    service.get_summary()  # reloads first, without broadcasting
+    delta = service.update_prices({})
+    assert delta.full_reload
+    assert [p["pair_id"] for p in delta.all_portfolios] == ["z"]
+    assert not service.update_prices({}).full_reload
+
+
+# ── price aggregation ────────────────────────────────────────────────────
+
+
+def test_quotes_mirror_the_other_token():
+    q = market_quotes({"bid": 0.40, "ask": 0.42}, {})
+    assert q == {"yes_bid": 0.40, "yes_ask": 0.42, "no_bid": 0.58, "no_ask": 0.6}
+    q = market_quotes({}, {"bid": 0.55, "ask": 0.57})
+    assert (q["yes_ask"], q["no_ask"]) == (pytest.approx(0.45), 0.57)
+    assert market_quotes({"ask": 1.0}, {})["yes_ask"] is None
+
+
+@pytest.fixture
+def aggregator(monkeypatch):
+    class Resolver:
+        def get_tokens_for_market(self, market_id):
+            return ["y", "n"] if market_id == "m" else []
+
+        def get_token_metadata(self, token_id):
+            return {"market_id": "m", "event_id": "e", "question": "Q?"}
+
+        def get_all_market_tokens(self):
+            return {"m": ["y", "n"]}
+
+    monkeypatch.setattr(pa_module, "token_resolver", Resolver())
+    return PriceAggregationService()
+
+
+def test_prices_go_stale_on_disconnect_and_with_age(aggregator):
+    now = datetime.now(timezone.utc)
+    asyncio.run(
+        aggregator._process_price_event(
+            {"token_id": "y", "bid": 0.4, "ask": 0.42, "timestamp": now}
+        )
+    )
+    m = aggregator.get_market_prices()["m"]
+    assert (m["yes_ask"], m["no_ask"], m["stale"]) == (0.42, 0.6, False)
+    assert m["event_id"] == "e"
+
+    asyncio.run(aggregator._process_price_event({"type": "disconnected", "token_ids": ["y"]}))
+    assert aggregator.get_market_prices()["m"]["stale"] is True
+
+    old = now - timedelta(seconds=pa_module.PRICE_STALE_SECONDS + 5)
+    asyncio.run(
+        aggregator._process_price_event(
+            {"token_id": "y", "bid": 0.4, "ask": 0.42, "timestamp": old}
+        )
+    )
+    assert aggregator.get_market_prices()["m"]["stale"] is True
+
+
+def test_unsubscribed_markets_are_forgotten(aggregator):
+    aggregator._market_prices["gone"] = {"yes": 0.5}
+    aggregator._token_prices["gone_token"] = {"bid": 0.5}
+    aggregator._prune_unsubscribed()
+    assert "gone" not in aggregator._market_prices
+    assert "gone_token" not in aggregator._token_prices
+
+
+def test_event_prices_skip_markets_without_a_price(aggregator):
+    aggregator._market_prices = {
+        "a": {"yes": None, "event_id": "e"},
+        "b": {"yes": 0.3, "event_id": "e"},
+    }
+    assert aggregator.get_prices()["e"].market_id == "b"
+
+
+# ── token resolver ───────────────────────────────────────────────────────
+
+
+def _gamma_market(mid, closed=False, events=True):
+    m = {
+        "id": mid,
+        "version": "v1",
+        "clobTokenIds": json.dumps([f"{mid}1", f"{mid}2"]),
+        "outcomes": '["Yes", "No"]',
+        "question": f"{mid}?",
+        "active": True,
+        "closed": closed,
+    }
+    if events:
+        m["events"] = [{"id": f"ev{mid}"}]
+    return m
+
+
+def test_resolver_batches_skips_closed_and_uses_event_ids(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    batches = []
+
+    async def fake_fetch(self, client, batch):
+        batches.append(list(batch))
+        return [
+            _gamma_market(mid, closed=(mid == "2"), events=(mid != "3"))
+            for mid in batch
+        ]
+
+    monkeypatch.setattr(tr_module.TokenResolver, "_fetch_markets", fake_fetch)
+    resolver = tr_module.TokenResolver()
+    market_events = {str(i): f"group{i}" for i in range(1, 121)}
+    asyncio.run(resolver._fetch_token_map(market_events))
+
+    assert sorted(len(b) for b in batches) == [20, 50, 50]  # 120 ids, 3 calls
+    assert resolver.get_tokens_for_market("2") == []  # closed: not subscribed
+    assert resolver.get_token_metadata("11")["event_id"] == "ev1"
+    assert resolver.get_token_metadata("31")["event_id"] == "group3"  # fallback
+
+
+def test_resolver_includes_open_position_markets(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    _write(tmp_path, [_portfolio("a", "t", "c", target_group_id="G")])
+    (tmp_path / "positions.json").write_text(
+        json.dumps([{"target_market_id": "pt", "cover_market_id": "pc"}])
+    )
+    seen = {}
+
+    async def fake_map(self, market_events):
+        seen.update(market_events)
+
+    monkeypatch.setattr(tr_module.TokenResolver, "_fetch_token_map", fake_map)
+    asyncio.run(tr_module.TokenResolver().refresh())
+    assert seen == {"t": "G", "c": None, "pt": None, "pc": None}
+
+
+# ── websocket ────────────────────────────────────────────────────────────
+
+
+def test_tokens_are_spread_over_connections():
+    chunks = chunk_tokens([str(i) for i in range(1201)])
+    assert [len(c) for c in chunks] == [500, 500, 201]
+
+
+def test_backoff_grows_and_caps():
+    assert backoff_seconds(0) == clob_websocket.RECONNECT_BASE_SECONDS
+    assert backoff_seconds(1) == 2 * clob_websocket.RECONNECT_BASE_SECONDS
+    assert backoff_seconds(50) == clob_websocket.RECONNECT_MAX_SECONDS
+
+
+class SilentSocket:
+    """Accepts sends, never answers (a half-dead connection)."""
+
+    def __init__(self):
+        self.sent = []
+        self.closed = asyncio.Event()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.closed.set()
+
+    async def send(self, msg):
+        self.sent.append(msg)
+
+    async def close(self):
+        self.closed.set()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await self.closed.wait()
+        raise StopAsyncIteration
+
+
+def test_missing_pong_forces_a_reconnect(monkeypatch):
+    monkeypatch.setattr(clob_websocket, "PING_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(clob_websocket, "PONG_TIMEOUT_SECONDS", 0.03)
+    monkeypatch.setattr(clob_websocket, "RECONNECT_BASE_SECONDS", 0.01)
+    sockets = []
+
+    def connect(url, **kwargs):
+        sockets.append(SilentSocket())
+        return sockets[-1]
+
+    async def scenario():
+        queue = asyncio.Queue()
+        client = ClobWebSocketClient(queue, connect=connect)
+        await client.start(["a", "b"])
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if len(sockets) >= 2:
+                break
+        await client.stop()
+        return queue
+
+    queue = asyncio.run(scenario())
+    assert len(sockets) >= 2  # the silent connection was dropped and redialled
+    assert "PING" in sockets[0].sent
+    assert json.loads(sockets[0].sent[0]) == {"assets_ids": ["a", "b"], "type": "market"}
+    notice = queue.get_nowait()
+    assert notice == {"type": "disconnected", "token_ids": ["a", "b"]}
+
+
+def test_backoff_is_not_reset_by_a_short_lived_connection(monkeypatch):
+    monkeypatch.setattr(clob_websocket, "PING_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(clob_websocket, "PONG_TIMEOUT_SECONDS", 0.02)
+    delays = []
+    real_sleep = asyncio.sleep
+
+    async def record_sleep(seconds):
+        if seconds >= clob_websocket.RECONNECT_BASE_SECONDS:
+            delays.append(seconds)
+        await real_sleep(0 if seconds >= 1 else seconds)
+
+    monkeypatch.setattr(clob_websocket.asyncio, "sleep", record_sleep)
+
+    async def scenario():
+        client = ClobWebSocketClient(asyncio.Queue(), connect=lambda u, **k: SilentSocket())
+        await client.start(["a"])
+        while len(delays) < 3:
+            await real_sleep(0.01)
+        await client.stop()
+
+    asyncio.run(scenario())
+    assert delays[:3] == [backoff_seconds(0), backoff_seconds(1), backoff_seconds(2)]
+
+
+def test_many_tokens_open_several_connections():
+    opened = []
+
+    def connect(url, **kwargs):
+        opened.append(SilentSocket())
+        return opened[-1]
+
+    async def scenario():
+        client = ClobWebSocketClient(asyncio.Queue(), connect=connect)
+        await client.start([str(i) for i in range(1100)])
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if len(opened) >= 3:
+                break
+        await client.stop()
+
+    asyncio.run(scenario())
+    sizes = sorted(len(json.loads(s.sent[0])["assets_ids"]) for s in opened[:3])
+    assert sizes == [100, 500, 500]

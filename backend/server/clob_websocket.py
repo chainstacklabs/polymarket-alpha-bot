@@ -7,6 +7,7 @@ to an async queue for processing by the aggregation service.
 
 import asyncio
 import json
+import time
 from datetime import datetime, timezone
 
 import websockets
@@ -17,10 +18,28 @@ from core.paths import CLOB_WS_URL
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
+# The market channel answers a "PING" text frame with "PONG" (checked live
+# 2026-11-29). No message (PONG or data) for PONG_TIMEOUT_SECONDS means the
+# connection is dead even if TCP hasn't noticed: close it and reconnect.
 PING_INTERVAL_SECONDS = 10
+PONG_TIMEOUT_SECONDS = 30
 RECONNECT_BASE_SECONDS = 2
 RECONNECT_MAX_SECONDS = 60
+# Backoff only resets after a connection stayed up this long, so a server
+# that accepts and immediately drops us doesn't get hammered every 2 s.
+STABLE_CONNECTION_SECONDS = 60
+# Tokens per connection; more tokens are spread over several connections.
 MAX_TOKENS_PER_CONNECTION = 500
+
+
+def chunk_tokens(token_ids: list[str], size: int = MAX_TOKENS_PER_CONNECTION):
+    """Split token IDs into per-connection subscription lists."""
+    return [token_ids[i : i + size] for i in range(0, len(token_ids), size)]
+
+
+def backoff_seconds(attempt: int) -> float:
+    """Exponential reconnect delay for the given consecutive failure count."""
+    return min(RECONNECT_BASE_SECONDS * (2**attempt), RECONNECT_MAX_SECONDS)
 
 
 # =============================================================================
@@ -63,176 +82,190 @@ class ClobWebSocketClient:
     WebSocket client for Polymarket CLOB price streaming.
 
     Handles:
-    - Connection with auto-reconnection (exponential backoff)
-    - Token ID subscription
-    - PING/PONG keepalive
-    - Event parsing and queue dispatch
+    - One connection per MAX_TOKENS_PER_CONNECTION tokens
+    - Auto-reconnection with exponential backoff (reset after a stable
+      connection, not on every connect)
+    - PING/PONG heartbeat with a timeout that forces a reconnect
+    - Event parsing and queue dispatch; on disconnect a
+      {"type": "disconnected", "token_ids": [...]} event marks those tokens'
+      prices stale until the reconnect's book snapshots refresh them
     """
 
-    def __init__(self, price_queue: asyncio.Queue) -> None:
+    def __init__(self, price_queue: asyncio.Queue, connect=None) -> None:
         """
         Initialize the WebSocket client.
 
         Args:
             price_queue: Queue to push price events to.
+            connect: websockets.connect-compatible factory (tests inject one).
         """
         self._price_queue = price_queue
+        self._connect = connect or websockets.connect
         self._token_ids: list[str] = []
-        self._ws: websockets.WebSocketClientProtocol | None = None
         self._running = False
-        self._connect_task: asyncio.Task | None = None
-        self._ping_task: asyncio.Task | None = None
-        self._reconnect_attempts = 0
-        self._resubscribe_event: asyncio.Event | None = None
+        self._tasks: list[asyncio.Task] = []
+        self._sockets: dict[int, object] = {}
+
+    @property
+    def connection_count(self) -> int:
+        """Connections currently open."""
+        return len(self._sockets)
 
     async def start(self, token_ids: list[str]) -> None:
         """
-        Start the WebSocket connection.
+        Start the WebSocket connections.
 
         Args:
             token_ids: List of CLOB token IDs to subscribe to.
         """
         if self._running:
             return
-
-        self._token_ids = token_ids[:MAX_TOKENS_PER_CONNECTION]
-        if len(token_ids) > MAX_TOKENS_PER_CONNECTION:
-            logger.warning(
-                f"Token count ({len(token_ids)}) exceeds limit "
-                f"({MAX_TOKENS_PER_CONNECTION}), truncating"
-            )
-
-        logger.info(f"Starting ClobWebSocketClient with {len(self._token_ids)} tokens")
         self._running = True
-        self._resubscribe_event = asyncio.Event()
-        self._connect_task = asyncio.create_task(self._connect_loop())
+        self._spawn(token_ids)
 
-    async def stop(self) -> None:
-        """Stop the WebSocket connection."""
-        logger.info("Stopping ClobWebSocketClient")
-        self._running = False
+    def _spawn(self, token_ids: list[str]) -> None:
+        self._token_ids = list(token_ids)
+        chunks = chunk_tokens(self._token_ids)
+        if len(chunks) > 1:
+            logger.info(
+                f"{len(self._token_ids)} tokens: using {len(chunks)} connections "
+                f"of up to {MAX_TOKENS_PER_CONNECTION}"
+            )
+        logger.info(f"Starting ClobWebSocketClient with {len(self._token_ids)} tokens")
+        self._tasks = [
+            asyncio.create_task(self._connection_loop(i, chunk))
+            for i, chunk in enumerate(chunks)
+        ]
 
-        # Cancel tasks
-        for task in [self._connect_task, self._ping_task]:
-            if task and not task.done():
+    async def _cancel_all(self) -> None:
+        for task in self._tasks:
+            if not task.done():
                 task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-
-        # Close WebSocket
-        if self._ws:
+        for task in self._tasks:
             try:
-                await self._ws.close()
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._tasks = []
+        for ws in list(self._sockets.values()):
+            try:
+                await ws.close()
             except Exception:
                 pass
+        self._sockets = {}
 
+    async def stop(self) -> None:
+        """Stop all WebSocket connections."""
+        logger.info("Stopping ClobWebSocketClient")
+        self._running = False
+        await self._cancel_all()
         logger.info("ClobWebSocketClient stopped")
 
     async def resubscribe(self, token_ids: list[str]) -> None:
         """
         Update subscription with new token IDs.
 
-        Closes current connection and reconnects with new tokens.
+        Closes the current connections and opens new ones for the new tokens.
         """
-        self._token_ids = token_ids[:MAX_TOKENS_PER_CONNECTION]
-        logger.info(f"Resubscribing to {len(self._token_ids)} tokens")
+        if list(token_ids) == self._token_ids and self._tasks:
+            return
+        logger.info(f"Resubscribing to {len(token_ids)} tokens")
+        await self._cancel_all()
+        if self._running:
+            self._spawn(token_ids)
 
-        # Wake up connect loop if it's waiting for tokens
-        if self._resubscribe_event:
-            self._resubscribe_event.set()
-
-        # Close current connection to trigger reconnect
-        if self._ws:
-            try:
-                await self._ws.close()
-            except Exception:
-                pass
-
-    async def _connect_loop(self) -> None:
-        """Main connection loop with auto-reconnection."""
+    async def _connection_loop(self, index: int, token_ids: list[str]) -> None:
+        """One connection's loop with auto-reconnection."""
+        failures = 0
         while self._running:
-            if not self._token_ids:
-                logger.warning("No tokens to subscribe to, waiting...")
-                # Wait for resubscribe event or timeout after 5s
-                if self._resubscribe_event:
-                    self._resubscribe_event.clear()
-                    try:
-                        await asyncio.wait_for(
-                            self._resubscribe_event.wait(), timeout=5.0
-                        )
-                    except asyncio.TimeoutError:
-                        pass
-                else:
-                    await asyncio.sleep(5)
-                continue
-
+            connected_at: float | None = None
             try:
-                logger.info(f"Connecting to {CLOB_WS_URL}")
-
-                async with websockets.connect(
+                logger.info(f"Connecting to {CLOB_WS_URL} [{index}]")
+                async with self._connect(
                     CLOB_WS_URL,
-                    ping_interval=None,  # We handle pings manually
+                    ping_interval=None,  # Polymarket wants text PINGs (below)
                     ping_timeout=None,
                 ) as ws:
-                    self._ws = ws
-                    self._reconnect_attempts = 0
-
-                    # Send subscription
-                    subscription = {
-                        "assets_ids": self._token_ids,
-                        "type": "market",
-                    }
+                    self._sockets[index] = ws
+                    connected_at = time.monotonic()
+                    subscription = {"assets_ids": token_ids, "type": "market"}
                     await ws.send(json.dumps(subscription))
                     logger.info(
-                        f"WebSocket connected, subscribed to {len(self._token_ids)} tokens"
+                        f"WebSocket [{index}] connected, subscribed to "
+                        f"{len(token_ids)} tokens"
                     )
+                    await self._run_connection(ws)
 
-                    # Start ping task
-                    self._ping_task = asyncio.create_task(self._ping_loop())
-
-                    try:
-                        # Listen for messages
-                        await self._message_loop()
-                    finally:
-                        if self._ping_task and not self._ping_task.done():
-                            self._ping_task.cancel()
-
+            except asyncio.CancelledError:
+                raise
             except websockets.exceptions.ConnectionClosed as e:
-                logger.warning(f"WebSocket connection closed: {e}")
+                logger.warning(f"WebSocket [{index}] connection closed: {e}")
             except Exception as e:
-                logger.error(f"WebSocket error: {e}")
+                logger.error(f"WebSocket [{index}] error: {e}")
+            finally:
+                self._sockets.pop(index, None)
 
-            # Reconnect with exponential backoff
-            if self._running:
-                backoff = min(
-                    RECONNECT_BASE_SECONDS * (2**self._reconnect_attempts),
-                    RECONNECT_MAX_SECONDS,
-                )
-                self._reconnect_attempts += 1
-                logger.info(
-                    f"Reconnecting in {backoff}s (attempt {self._reconnect_attempts})..."
-                )
-                await asyncio.sleep(backoff)
+            if not self._running:
+                break
+            self._notify_disconnected(token_ids)
 
-        logger.info("WebSocket connect loop stopped")
+            # Reset the backoff only after a connection that stayed up
+            if (
+                connected_at is not None
+                and time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS
+            ):
+                failures = 0
+            delay = backoff_seconds(failures)
+            failures += 1
+            logger.info(
+                f"WebSocket [{index}] reconnecting in {delay}s (attempt {failures})..."
+            )
+            await asyncio.sleep(delay)
 
-    async def _ping_loop(self) -> None:
-        """Send PING keepalive messages."""
-        while self._running and self._ws:
+        logger.info(f"WebSocket [{index}] connect loop stopped")
+
+    async def _run_connection(self, ws) -> None:
+        """Read messages and heartbeat until either ends the connection."""
+        last_seen = [time.monotonic()]
+        heartbeat = asyncio.create_task(self._heartbeat(ws, last_seen))
+        try:
+            await self._message_loop(ws, last_seen)
+        finally:
+            heartbeat.cancel()
             try:
-                await asyncio.sleep(PING_INTERVAL_SECONDS)
-                if self._ws and self._running:
-                    await self._ws.send("PING")
-                    logger.debug("PING sent")
+                await heartbeat
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def _heartbeat(self, ws, last_seen: list[float]) -> None:
+        """Send PING; close the socket if nothing came back in time."""
+        while True:
+            await asyncio.sleep(PING_INTERVAL_SECONDS)
+            if time.monotonic() - last_seen[0] > PONG_TIMEOUT_SECONDS:
+                logger.warning(
+                    f"No PONG or data for {PONG_TIMEOUT_SECONDS}s, reconnecting"
+                )
+                await ws.close()
+                return
+            try:
+                await ws.send("PING")
             except Exception as e:
                 logger.warning(f"Ping failed: {e}")
-                break
+                await ws.close()
+                return
 
-    async def _message_loop(self) -> None:
+    def _notify_disconnected(self, token_ids: list[str]) -> None:
+        try:
+            self._price_queue.put_nowait(
+                {"type": "disconnected", "token_ids": list(token_ids)}
+            )
+        except asyncio.QueueFull:
+            logger.warning("Price queue full, dropping disconnect notice")
+
+    async def _message_loop(self, ws, last_seen: list[float]) -> None:
         """Process incoming WebSocket messages."""
-        async for message in self._ws:
+        async for message in ws:
+            last_seen[0] = time.monotonic()
             if message == "PONG":
                 logger.debug("PONG received")
                 continue
