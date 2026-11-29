@@ -41,6 +41,14 @@ def _is_tradeable(market: dict) -> bool:
     )
 
 
+def _mtime(path) -> float | None:
+    """A file's modification time, or None if it doesn't exist."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
 def _event_id(market: dict, fallback: str | None) -> str:
     """The Gamma event a market belongs to (Gamma no longer sends groupItemId)."""
     events = market.get("events") or []
@@ -72,9 +80,11 @@ class TokenResolver:
         # Market ID → [yes_token_id, no_token_id]
         self._market_to_tokens: dict[str, list[str]] = {}
 
-        # File modification times for change detection
+        # File modification times seen at the last load (None = absent)
         self._portfolios_mtime: float | None = None
         self._positions_mtime: float | None = None
+        # Both files were read fine at the last refresh and named no market
+        self._sources_empty = False
 
         # Set by the last fetch: refetch on a timer, not only on file changes
         self._fetched_at = 0.0
@@ -125,8 +135,8 @@ class TokenResolver:
 
     def should_refresh(self) -> bool:
         """Check if token mapping needs refresh (portfolios/positions changed)."""
-        # First load or no tokens
-        if not self._token_map:
+        # First load or no tokens (unless the sources really are empty)
+        if not self._token_map and not self._sources_empty:
             return True
 
         age = time.monotonic() - self._fetched_at
@@ -135,43 +145,56 @@ class TokenResolver:
         if self._has_paused_markets and age >= UNTRADEABLE_RECHECK_SECONDS:
             return True
 
+        # Created, modified or deleted since the last load
         for path, seen in (
             (LIVE_DIR / "portfolios.json", self._portfolios_mtime),
             (LIVE_DIR / "positions.json", self._positions_mtime),
         ):
-            try:
-                if path.exists() and (seen is None or path.stat().st_mtime > seen):
-                    logger.debug(f"{path.name} modified, refresh needed")
-                    return True
-            except OSError:
-                pass
+            if _mtime(path) != seen:
+                logger.debug(f"{path.name} changed, refresh needed")
+                return True
 
         return False
 
     async def refresh(self) -> None:
         """Reload market IDs and refetch token mapping from Gamma API."""
-        market_events = await self._load_market_ids_from_portfolios()
-        for market_id in self._load_market_ids_from_positions():
+        portfolio_events = await self._load_market_ids_from_portfolios()
+        position_ids = self._load_market_ids_from_positions()
+        if (portfolio_events is None or position_ids is None) and self._token_map:
+            logger.warning("Keeping the current subscriptions: a source failed to load")
+            return
+        market_events = dict(portfolio_events or {})
+        for market_id in position_ids or set():
             market_events.setdefault(market_id, None)
 
+        self._sources_empty = (
+            not market_events
+            and portfolio_events is not None
+            and position_ids is not None
+        )
         if not market_events:
             logger.warning("No market IDs found in portfolios.json or positions")
+            if self._sources_empty:
+                # Nothing left to price: let the aggregator unsubscribe
+                self._token_map = {}
+                self._market_to_tokens = {}
             return
 
         await self._fetch_token_map(market_events)
 
-    async def _load_market_ids_from_portfolios(self) -> dict[str, str | None]:
-        """Market IDs of the top portfolios -> their event (group) ID."""
+    async def _load_market_ids_from_portfolios(self) -> dict[str, str | None] | None:
+        """Market IDs of the top portfolios -> their event (group) ID.
+
+        None if the file exists but can't be read.
+        """
         portfolios_path = LIVE_DIR / "portfolios.json"
+        self._portfolios_mtime = _mtime(portfolios_path)
 
         if not portfolios_path.exists():
             logger.warning(f"portfolios.json not found at {portfolios_path}")
             return {}
 
         try:
-            # Cache file mtime
-            self._portfolios_mtime = portfolios_path.stat().st_mtime
-
             data = json.loads(portfolios_path.read_text())
             portfolios = data.get("portfolios", []) if isinstance(data, dict) else data
 
@@ -189,14 +212,16 @@ class TokenResolver:
 
         except (json.JSONDecodeError, OSError) as e:
             logger.error(f"Error loading portfolios.json: {e}")
-            return {}
+            return None
 
-    def _load_market_ids_from_positions(self) -> set[str]:
-        """Markets of recorded positions (read-only), so they stay priced."""
+    def _load_market_ids_from_positions(self) -> set[str] | None:
+        """Markets of recorded positions (read-only), so they stay priced.
+
+        None if they can't be read.
+        """
         positions_path = LIVE_DIR / "positions.json"
+        self._positions_mtime = _mtime(positions_path)
         try:
-            if positions_path.exists():
-                self._positions_mtime = positions_path.stat().st_mtime
             # Imported here: core.positions imports the price service, which
             # imports this module.
             from core.positions.storage import PositionStorage
@@ -204,7 +229,7 @@ class TokenResolver:
             entries = PositionStorage(positions_path).load_all()
         except Exception as e:
             logger.warning(f"Could not read positions for price subscription: {e}")
-            return set()
+            return None
         ids = set()
         for entry in entries:
             for side in ("target", "cover"):

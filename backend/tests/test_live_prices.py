@@ -321,6 +321,49 @@ def test_paused_markets_are_rechecked_until_they_trade(monkeypatch, tmp_path):
     assert not resolver.should_refresh()
 
 
+def _subscribed_resolver():
+    resolver = tr_module.TokenResolver()
+    resolver._token_map = {"t1": {"market_id": "m"}, "t2": {"market_id": "m"}}
+    resolver._market_to_tokens = {"m": ["t1", "t2"]}
+    return resolver
+
+
+def test_empty_sources_clear_subscriptions(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    _write(tmp_path, [])  # last portfolio gone, no positions file
+    resolver = _subscribed_resolver()
+    asyncio.run(resolver.refresh())
+    assert resolver.get_all_market_tokens() == {}
+    assert not resolver.should_refresh()  # quiet until a file changes
+
+
+def test_unreadable_portfolios_keep_the_last_subscriptions(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    (tmp_path / "portfolios.json").write_text("{not json")
+    resolver = _subscribed_resolver()
+    asyncio.run(resolver.refresh())
+    assert resolver.get_all_market_tokens() == {"m": ["t1", "t2"]}
+
+
+def test_deleting_a_source_file_triggers_one_refresh(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    _write(tmp_path, [_portfolio("a", "t", "c")])
+    (tmp_path / "positions.json").write_text(json.dumps([{"target_market_id": "p"}]))
+
+    async def fake_map(self, market_events):
+        self._token_map = {"x": {"market_id": "t"}}
+
+    monkeypatch.setattr(tr_module.TokenResolver, "_fetch_token_map", fake_map)
+    resolver = tr_module.TokenResolver()
+    asyncio.run(resolver.refresh())
+    assert not resolver.should_refresh()
+
+    (tmp_path / "positions.json").unlink()
+    assert resolver.should_refresh()
+    asyncio.run(resolver.refresh())
+    assert not resolver.should_refresh()  # absent and already seen absent
+
+
 def test_resolver_includes_open_position_markets(monkeypatch, tmp_path):
     monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
     _write(tmp_path, [_portfolio("a", "t", "c", target_group_id="G")])
