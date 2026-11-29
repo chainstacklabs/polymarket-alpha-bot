@@ -41,7 +41,7 @@ STEPS: dict[int, StepDef] = {
     3: StepDef(
         number=3,
         title="Detect New",
-        description="Comparing against processed data to find new groups",
+        description="Finding groups without implications yet, and groups with new markets",
         emoji="🔍",
     ),
     4: StepDef(
@@ -65,7 +65,7 @@ STEPS: dict[int, StepDef] = {
     7: StepDef(
         number=7,
         title="Build Portfolios",
-        description="Calculating coverage metrics and opportunity tiers",
+        description="Pricing pairs at the ask, net of fees, and ranking them into tiers",
         emoji="💼",
     ),
     8: StepDef(

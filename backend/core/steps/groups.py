@@ -22,6 +22,7 @@ Partition types:
     - "single": only one market (skipped)
 """
 
+import json
 import re
 from dataclasses import asdict, dataclass, field
 
@@ -48,7 +49,13 @@ MIN_MARKETS_PER_GROUP = 1
 
 @dataclass
 class Market:
-    """Individual market within a group."""
+    """Individual market within a group.
+
+    price_yes / price_no are Gamma's outcomePrices (display midpoints);
+    ask_yes / ask_no are what one share costs to buy: YES = Gamma `bestAsk`,
+    NO = 1 - `bestBid` (the CLOB mirrors a YES bid as a NO ask). None when
+    that side of the book is empty.
+    """
 
     id: str
     question: str
@@ -60,6 +67,11 @@ class Market:
     volume: float
     resolution_date: str | None
     group_id: str = ""  # Added for state management
+    ask_yes: float | None = None
+    ask_no: float | None = None
+    # Taker fees (Gamma field names, read by expand/portfolios as-is)
+    feesEnabled: bool = False
+    feeSchedule: dict | None = None
 
 
 @dataclass
@@ -119,6 +131,42 @@ def has_threshold_bracket(label: str | None) -> bool:
     return bool(
         label and not has_date_bracket(label) and THRESHOLD_PATTERN.search(label)
     )
+
+
+def _open_price(value) -> float | None:
+    """A book price strictly between 0 and 1, else None.
+
+    Gamma reports an empty side as a missing bestBid or a bestAsk of 1.
+    """
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if 0.0 < price < 1.0 else None
+
+
+def market_prices(m: dict) -> tuple[float, float, float | None, float | None] | None:
+    """(price_yes, price_no, ask_yes, ask_no) for a raw Gamma market.
+
+    None if the market has no outcomePrices (some v2 markets send null): a 0.0
+    price would look like a free leg and a huge fake profit.
+    """
+    prices = m.get("outcomePrices")
+    if isinstance(prices, str):
+        try:
+            prices = json.loads(prices)
+        except json.JSONDecodeError:
+            prices = None
+    if not isinstance(prices, list) or len(prices) < 2:
+        return None
+    try:
+        price_yes, price_no = float(prices[0]), float(prices[1])
+    except (TypeError, ValueError):
+        return None
+    best_bid = _open_price(m.get("bestBid"))
+    ask_yes = _open_price(m.get("bestAsk"))
+    ask_no = round(1.0 - best_bid, 6) if best_bid is not None else None
+    return price_yes, price_no, ask_yes, ask_no
 
 
 def is_placeholder(market: dict) -> bool:
@@ -336,6 +384,20 @@ def build_group_from_event(event: dict) -> Group | None:
     if FILTER_PLACEHOLDERS:
         raw_markets = [m for m in raw_markets if not is_placeholder(m)]
 
+    # Drop markets with no prices, and markets where neither side can be
+    # bought (no ask on YES, no bid to mirror as a NO ask): nothing to trade.
+    priced: list[tuple[dict, tuple]] = []
+    for m in raw_markets:
+        p = market_prices(m)
+        if p is None:
+            logger.debug(f"Skipping market {m.get('id')}: no outcomePrices")
+            continue
+        if p[2] is None and p[3] is None:
+            logger.debug(f"Skipping market {m.get('id')}: empty order book")
+            continue
+        priced.append((m, p))
+    raw_markets = [m for m, _ in priced]
+
     if len(raw_markets) < MIN_MARKETS_PER_GROUP:
         return None
 
@@ -355,13 +417,7 @@ def build_group_from_event(event: dict) -> Group | None:
     sum_yes_prices = 0.0
     earliest_resolution: str | None = None
 
-    for m in raw_markets:
-        prices = m.get("outcomePrices", [0, 0])
-        if isinstance(prices, list) and len(prices) >= 2:
-            price_yes, price_no = float(prices[0]), float(prices[1])
-        else:
-            price_yes, price_no = 0.0, 0.0
-
+    for m, (price_yes, price_no, ask_yes, ask_no) in priced:
         liquidity = float(m.get("liquidityNum") or m.get("liquidity") or 0)
         volume = float(m.get("volumeNum") or m.get("volume") or 0)
 
@@ -380,6 +436,10 @@ def build_group_from_event(event: dict) -> Group | None:
             volume=volume,
             resolution_date=resolution,
             group_id=event_id,
+            ask_yes=ask_yes,
+            ask_no=ask_no,
+            feesEnabled=bool(m.get("feesEnabled")),
+            feeSchedule=m.get("feeSchedule") if m.get("feesEnabled") else None,
         )
         markets.append(market)
 

@@ -10,7 +10,9 @@ Manages:
 """
 
 import json
+import os
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +24,7 @@ from loguru import logger
 # =============================================================================
 
 from core.paths import LIVE_DIR, SEED_DIR
+from core.portfolio_metrics import tier_threshold_descriptions
 
 STATE_DB_PATH = LIVE_DIR / "state.db"
 
@@ -68,12 +71,12 @@ class PipelineState:
         self.live_dir = self.db_path.parent
         self.live_dir.mkdir(parents=True, exist_ok=True)
 
-        self.conn = sqlite3.connect(self.db_path)
+        # The pipeline (worker thread) and the market poller can write at the
+        # same time from separate connections: wait for the lock instead of
+        # failing with "database is locked".
+        self.conn = sqlite3.connect(self.db_path, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self._init_tables()
-
-        # In-memory cache for fast access during pipeline run
-        self._processed_group_ids_cache: set[str] | None = None
 
         # Auto-import seed data if database is empty
         self._import_seed_if_empty()
@@ -106,7 +109,8 @@ class PipelineState:
                 partition_type TEXT,  -- 'candidate', 'threshold', 'timeframe'
                 embedding_text TEXT,  -- Normalized for comparison
                 data JSON,            -- Full group object with markets
-                processed_at TEXT
+                processed_at TEXT,
+                active INTEGER DEFAULT 1  -- 1 = in the latest fetch
             );
 
             -- Group-level implications (LLM results - CACHED FOREVER)
@@ -202,6 +206,15 @@ class PipelineState:
             )
             self.conn.commit()
             logger.info("Migration: Added prompt_version column to validated_pairs")
+
+        # Migration 3: groups.active, so exports and expansion skip groups
+        # (events) that are no longer in the fetch (closed or resolved).
+        cursor = self.conn.execute("PRAGMA table_info(groups)")
+        group_columns = {row[1] for row in cursor.fetchall()}
+        if "active" not in group_columns:
+            self.conn.execute("ALTER TABLE groups ADD COLUMN active INTEGER DEFAULT 1")
+            self.conn.commit()
+            logger.info("Migration: Added active column to groups")
 
     # =========================================================================
     # RUN MANAGEMENT
@@ -311,17 +324,31 @@ class PipelineState:
     # GROUP MANAGEMENT
     # =========================================================================
 
-    def get_processed_group_ids(self) -> set[str]:
-        """Get all processed group IDs."""
-        if self._processed_group_ids_cache is None:
-            cursor = self.conn.execute("SELECT group_id FROM groups")
-            self._processed_group_ids_cache = {row[0] for row in cursor.fetchall()}
-        return self._processed_group_ids_cache
+    def get_group_ids_without_implications(self, all_ids: list[str]) -> set[str]:
+        """Group IDs with no cached implication row.
 
-    def get_new_group_ids(self, all_ids: list[str]) -> set[str]:
-        """Get group IDs that haven't been processed yet."""
-        processed = self.get_processed_group_ids()
-        return set(all_ids) - processed
+        This is what "new" means: a group is only done once its implications
+        are saved, so a failed or interrupted run retries it next time (the
+        groups table is written before step 4 and can't be used for this).
+        """
+        cursor = self.conn.execute("SELECT group_id FROM implications")
+        done = {row[0] for row in cursor.fetchall()}
+        return set(all_ids) - done
+
+    def get_active_groups(self) -> list[dict]:
+        """Groups present in the latest fetch (not closed or resolved)."""
+        cursor = self.conn.execute("SELECT data FROM groups WHERE active = 1")
+        return [json.loads(row[0]) for row in cursor.fetchall()]
+
+    def set_active_groups(self, group_ids: list[str]) -> None:
+        """Mark exactly these groups active (the rest dropped out of the fetch)."""
+        ids = set(group_ids)
+        rows = self.conn.execute("SELECT group_id FROM groups").fetchall()
+        self.conn.executemany(
+            "UPDATE groups SET active = ? WHERE group_id = ?",
+            [(1 if row[0] in ids else 0, row[0]) for row in rows],
+        )
+        self.conn.commit()
 
     def get_all_groups(self) -> list[dict]:
         """Get all processed groups."""
@@ -337,13 +364,14 @@ class PipelineState:
         return json.loads(row[0]) if row else None
 
     def add_groups(self, groups: list[dict]) -> None:
-        """Add new processed groups."""
+        """Add or replace groups (with their current markets), marked active."""
         now = datetime.now(timezone.utc).isoformat()
         self.conn.executemany(
             """
             INSERT OR REPLACE INTO groups
-            (group_id, title, slug, partition_type, embedding_text, data, processed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (group_id, title, slug, partition_type, embedding_text, data,
+             processed_at, active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1)
             """,
             [
                 (
@@ -359,7 +387,6 @@ class PipelineState:
             ],
         )
         self.conn.commit()
-        self._processed_group_ids_cache = None
 
     # =========================================================================
     # MARKET MANAGEMENT
@@ -448,6 +475,7 @@ class PipelineState:
             SELECT group_id, title, yes_covered_by, no_covered_by,
                    extracted_at, llm_model
             FROM implications
+            ORDER BY group_id
             """
         )
         return [
@@ -556,13 +584,75 @@ class PipelineState:
             for row in cursor.fetchall()
         ]
 
+    def get_validation_verdicts(self, prompt_version: int) -> dict[str, dict]:
+        """Cached verdicts (valid or invalid) from this validation prompt version.
+
+        Verdicts from another version are left out, so callers treat those
+        pairs as unvalidated and send them to the LLM again.
+        """
+        cursor = self.conn.execute(
+            """
+            SELECT pair_id, viability_score, is_valid, validation_reason,
+                   validated_at, llm_model, prompt_version
+            FROM validated_pairs WHERE prompt_version = ?
+            """,
+            (prompt_version,),
+        )
+        return {
+            row[0]: {
+                "pair_id": row[0],
+                "viability_score": row[1] if row[1] is not None else 0.0,
+                "is_valid": bool(row[2]) if row[2] is not None else True,
+                "validation_reason": row[3],
+                "validated_at": row[4],
+                "llm_model": row[5],
+                "prompt_version": row[6],
+            }
+            for row in cursor.fetchall()
+        }
+
+    def get_all_validation_verdicts(self) -> list[dict]:
+        """Every cached verdict, valid or not, with its prompt version (seed)."""
+        cursor = self.conn.execute(
+            """
+            SELECT pair_id, target_group_id, target_market_id, target_position,
+                   cover_group_id, cover_market_id, cover_position,
+                   cover_probability, viability_score, is_valid, validation_reason,
+                   validated_at, llm_model, prompt_version
+            FROM validated_pairs
+            """
+        )
+        keys = (
+            "pair_id",
+            "target_group_id",
+            "target_market_id",
+            "target_position",
+            "cover_group_id",
+            "cover_market_id",
+            "cover_position",
+            "cover_probability",
+            "viability_score",
+            "is_valid",
+            "validation_reason",
+            "validated_at",
+            "llm_model",
+            "prompt_version",
+        )
+        verdicts = []
+        for row in cursor.fetchall():
+            v = dict(zip(keys, row))
+            v["is_valid"] = bool(v["is_valid"]) if v["is_valid"] is not None else True
+            verdicts.append(v)
+        return verdicts
+
     def add_validated_pairs(
         self, pairs: list[dict], llm_model: str, prompt_version: int | None = None
     ) -> None:
         """
-        Add LLM-validated pairs (CACHED).
+        Add LLM verdicts (CACHED), valid or invalid.
 
-        Reused until the validation prompt version changes.
+        Reused until the validation prompt version changes. A pair's own
+        `llm_model` / `prompt_version` (seed import) win over the arguments.
         """
         now = datetime.now(timezone.utc).isoformat()
         self.conn.executemany(
@@ -587,21 +677,14 @@ class PipelineState:
                     p.get("viability_score", 0.0),
                     1 if p.get("is_valid", True) else 0,  # Store as integer
                     p.get("validation_reason", ""),
-                    now,
-                    llm_model,
-                    prompt_version,
+                    p.get("validated_at") or now,
+                    p.get("llm_model") or llm_model,
+                    p.get("prompt_version", prompt_version),
                 )
                 for p in pairs
             ],
         )
         self.conn.commit()
-
-    def is_pair_validated(self, pair_id: str) -> bool:
-        """Check if a pair is already validated (cached)."""
-        cursor = self.conn.execute(
-            "SELECT 1 FROM validated_pairs WHERE pair_id = ?", (pair_id,)
-        )
-        return cursor.fetchone() is not None
 
     # =========================================================================
     # PORTFOLIO MANAGEMENT
@@ -620,7 +703,7 @@ class PipelineState:
         """Save portfolios (replaces all existing)."""
         now = datetime.now(timezone.utc).isoformat()
 
-        # Deduplicate by pair_id (keep first occurrence, which has best coverage due to sorting)
+        # Deduplicate by pair_id (keep first occurrence, the best-ranked one)
         seen_ids: set[str] = set()
         unique_portfolios = []
         for p in portfolios:
@@ -729,9 +812,6 @@ class PipelineState:
         """)
         self.conn.commit()
 
-        # Clear caches
-        self._processed_group_ids_cache = None
-
         # Remove _live files
         for path in [GROUPS_PATH, PORTFOLIOS_PATH]:
             if path.exists():
@@ -770,7 +850,8 @@ class PipelineState:
         """
         Export current state to seed file for bootstrapping new installations.
 
-        Exports: groups, implications, validated_pairs, markets
+        Exports: groups, implications, every validation verdict (valid and
+        invalid, with its prompt_version so stale ones are re-checked), markets
         Skips: portfolios (recalculated from prices), run history
 
         Returns:
@@ -781,7 +862,7 @@ class PipelineState:
         # Fetch all tables
         groups = self.get_all_groups()
         implications = self.get_all_implications()
-        validated_pairs = self.get_all_validated_pairs()
+        validated_pairs = self.get_all_validation_verdicts()
 
         # Get markets directly from DB
         cursor = self.conn.execute(
@@ -824,7 +905,7 @@ class PipelineState:
         # Create seed directory and write file
         try:
             SEED_DIR.mkdir(parents=True, exist_ok=True)
-            SEED_DATA_PATH.write_text(json.dumps(seed_data, indent=2))
+            write_json_atomic(SEED_DATA_PATH, seed_data)
         except OSError as e:
             logger.error(f"Failed to export seed data: {e}")
             return {"status": "error", "reason": f"write_failed: {e}"}
@@ -898,12 +979,9 @@ class PipelineState:
             self.add_implications(implications, llm_model=llm_model)
 
         if validated_pairs:
-            llm_model = (
-                validated_pairs[0].get("llm_model", "seed")
-                if validated_pairs
-                else "seed"
-            )
-            self.add_validated_pairs(validated_pairs, llm_model=llm_model)
+            # Each verdict keeps its own llm_model and prompt_version (older
+            # seeds have neither: NULL version means "re-check").
+            self.add_validated_pairs(validated_pairs, llm_model="seed")
 
         result = {
             "status": "imported",
@@ -943,6 +1021,19 @@ def load_state() -> PipelineState:
     return PipelineState()
 
 
+def write_json_atomic(path: Path, data: object) -> None:
+    """Write JSON to a temp file next to `path`, then rename it into place.
+
+    Readers (API, price streamer, token resolver) poll these files; an
+    in-place write lets them read a half-written file.
+    """
+    # pid + thread: the pipeline thread and the poller thread may export at
+    # the same time
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    os.replace(tmp, path)
+
+
 def export_live_data(
     state: PipelineState,
     groups: list[dict],
@@ -968,13 +1059,13 @@ def export_live_data(
         },
         "groups": groups,
     }
-    GROUPS_PATH.write_text(json.dumps(groups_data, indent=2))
+    write_json_atomic(GROUPS_PATH, groups_data)
 
     # Portfolios with metadata
     tier_counts = {}
     profitable_count = 0
     for p in portfolios:
-        tier = p.get("tier", 4)
+        tier = p.get("tier", 3)
         tier_counts[f"tier_{tier}"] = tier_counts.get(f"tier_{tier}", 0) + 1
         if p.get("expected_profit", 0) > 0:
             profitable_count += 1
@@ -985,17 +1076,12 @@ def export_live_data(
             "count": len(portfolios),
             "by_tier": tier_counts,
             "profitable_count": profitable_count,
-            "tier_thresholds": {
-                "tier_1": ">=95% coverage",
-                "tier_2": ">=90% coverage",
-                "tier_3": ">=85% coverage",
-                "tier_4": "<85% coverage",
-            },
+            "tier_thresholds": tier_threshold_descriptions(),
             "source": "pipeline",
         },
         "portfolios": portfolios,
     }
-    PORTFOLIOS_PATH.write_text(json.dumps(portfolios_data, indent=2))
+    write_json_atomic(PORTFOLIOS_PATH, portfolios_data)
 
     logger.info(
         f"Exported to _live/: {len(groups)} groups, {len(portfolios)} portfolios "

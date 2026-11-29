@@ -135,28 +135,15 @@ class StepTracker:
         elapsed = stats.get("elapsed_seconds", 0)
         portfolios = stats.get("portfolios", 0)
         new_groups = stats.get("new_groups", 0)
+        changed_groups = stats.get("changed_groups", 0)
 
         self._console.print()
         self._console.print("[bold green]━━━ Pipeline Complete ━━━[/]")
         self._console.print(
             f"[dim]  Time: {elapsed:.1f}s • "
             f"New groups: {new_groups} • "
+            f"Changed: {changed_groups} • "
             f"Portfolios: {portfolios}[/]"
-        )
-        self._console.print()
-
-    def print_price_update(self, stats: dict) -> None:
-        """Print price-only update summary."""
-        if self._quiet:
-            return
-
-        elapsed = stats.get("elapsed_seconds", 0)
-        prices_updated = stats.get("prices_updated", 0)
-
-        self._console.print()
-        self._console.print("[bold blue]━━━ Prices Updated ━━━[/]")
-        self._console.print(
-            f"[dim]  Time: {elapsed:.1f}s • Prices updated: {prices_updated}[/]"
         )
         self._console.print()
 

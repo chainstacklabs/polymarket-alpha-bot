@@ -17,9 +17,9 @@ Each step mirrors a stage of `backend/core/runner.py` and writes `data/<step>/<r
 | `03_extract_implications.py` | `core/steps/implications.py` | LLM finds logical implications between groups, then derives covers (`--dry-run` prints the prompt) |
 | `04_expand_pairs.py` | `core/steps/expand.py` | Expand group implications into market-level target/cover pairs |
 | `05_validate_pairs.py` | `core/steps/validate.py`, `hedge_checks.py` | Rule checks (deadlines, both-lose number ladders, cost under $1), then LLM validation (`--dry-run` skips the LLM) |
-| `06_find_portfolios.py` | `core/steps/portfolios.py` | Cost, coverage, fees, and tiers for valid pairs |
+| `06_find_portfolios.py` | `core/steps/portfolios.py`, `portfolio_metrics.py` | Cost at the ask, fees, expected profit, and tiers (net return + liquidity) for valid pairs |
 | `07_websocket_prices.py` | `server/clob_websocket.py` | Stream live order book prices for portfolio tokens |
-| `08_new_market_polling.py` | `core/market_poller.py` | Poll Gamma for newly created events |
+| `08_new_market_polling.py` | `core/market_poller.py` | Poll Gamma for new events and new markets in known events |
 
 `03` and `05` call OpenRouter (`OPENROUTER_API_KEY`, `IMPLICATIONS_MODEL`, `VALIDATION_MODEL` in `.env`) and cost money; the other steps are free.
 
