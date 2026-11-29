@@ -38,3 +38,29 @@ def test_none_when_trades_dont_add_up_or_fail():
     assert matched_gross(_client([trade]), _order(("t1",))) is None  # 3 of 5 shares
     broken = NS(list_account_trades=lambda id: (_ for _ in ()).throw(RuntimeError("down")))
     assert matched_gross(broken, _order(("t1",))) is None
+
+
+def test_empty_associate_trades_searches_the_tokens_trades():
+    # The SDK may return a matched order with associate_trades=(): find its
+    # trades among the account's trades on that token, newest page first.
+    mine = NS(id="t1", taker_order_id="0xorder", size=5, price=0.38, maker_orders=[_maker(0.38, 5)])
+    other = NS(id="t0", taker_order_id="0xother", size=7, price=0.5, maker_orders=[_maker(0.5, 7)])
+    queries = []
+
+    def pages():
+        yield NS(items=[other, mine])
+        raise AssertionError("older pages read after all shares were found")
+
+    def list_account_trades(**query):
+        queries.append(query)
+        return pages()
+
+    gross = matched_gross(NS(list_account_trades=list_account_trades), _order(()))
+    assert queries == [{"asset_id": TOKEN}]
+    assert abs(gross - 1.90) < 1e-9  # not 5 x the 0.34 floor
+
+
+def test_empty_associate_trades_without_a_match_is_none():
+    other = NS(id="t0", taker_order_id="0xother", size=5, price=0.5, maker_orders=[_maker(0.5, 5)])
+    client = NS(list_account_trades=lambda **q: [NS(items=[other])])
+    assert matched_gross(client, _order(())) is None
