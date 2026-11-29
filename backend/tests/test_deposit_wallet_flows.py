@@ -283,9 +283,24 @@ def _patched_public_client(state=None, error: Exception | None = None):
 def test_check_approvals_uses_sdk_state_for_deposit_wallet():
     wallet = _manager_with_deposit("0xDeposit")
     ctx, client = _patched_public_client(state=MagicMock(is_fully_approved=True))
-    with ctx:
+    with ctx, patch("core.wallet.manager.neg_risk_adapter_approved", return_value=True):
         assert wallet.check_approvals() is True
     client.get_trading_approvals_state.assert_called_once_with(wallet="0xDeposit")
+
+
+def test_check_approvals_false_when_adapter_approval_missing_or_unreadable():
+    """The SDK's set omits the NegRiskAdapter; an RPC read that fails (None)
+    must not pass for approved."""
+    for adapter in (False, None):
+        wallet = _manager_with_deposit("0xDeposit")
+        ctx, _ = _patched_public_client(state=MagicMock(is_fully_approved=True))
+        with (
+            ctx,
+            patch(
+                "core.wallet.manager.neg_risk_adapter_approved", return_value=adapter
+            ),
+        ):
+            assert wallet.check_approvals() is False
 
 
 def test_check_approvals_false_when_sdk_reports_missing():

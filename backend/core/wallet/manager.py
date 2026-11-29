@@ -333,7 +333,9 @@ class WalletManager:
         except Exception as e:
             logger.warning(f"Could not read trading approvals for {deposit}: {e}")
             return False
-        if neg_risk_adapter_approved(self._get_web3(), deposit) is False:
+        # Not in the SDK's set; unknown (failed read) is not approved, as in
+        # _set_approvals.
+        if neg_risk_adapter_approved(self._get_web3(), deposit) is not True:
             return False
         return state.is_fully_approved
 
