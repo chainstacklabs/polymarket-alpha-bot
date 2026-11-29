@@ -16,6 +16,7 @@ import { KeyboardShortcutsHelp } from '@/components/terminal/KeyboardShortcutsHe
 import { PortfolioTable } from '@/components/terminal/PortfolioTable'
 import { StatusIndicators } from '@/components/StatusIndicators'
 import { getApiBaseUrl } from '@/config/api-config'
+import { netReturn } from '@/config/tier-config'
 
 // =============================================================================
 // TYPES
@@ -152,20 +153,17 @@ export default function TerminalPage() {
       )
     })
 
-    // Multi-field sort: viability_score (desc), then expected_profit (desc)
-    // This keeps portfolios stable within each LLM confidence tier while
-    // allowing profitability ordering to update as prices change
+    // Same order as the backend: tier (asc), then net return after fees
+    // (desc), so it updates as prices change
     const sortFn = (a: Portfolio, b: Portfolio) => {
-      // Primary sort: viability_score descending (undefined values at end)
-      const aScore = a.viability_score ?? -1
-      const bScore = b.viability_score ?? -1
-      if (aScore !== bScore) {
-        return bScore - aScore // descending
+      if (a.tier !== b.tier) {
+        return a.tier - b.tier
       }
 
-      // Secondary sort: expected_profit descending
-      if (a.expected_profit !== b.expected_profit) {
-        return b.expected_profit - a.expected_profit // descending
+      const aReturn = netReturn(a)
+      const bReturn = netReturn(b)
+      if (aReturn !== bReturn) {
+        return bReturn - aReturn // descending
       }
 
       // Tie-breaker: pair_id for stable sorting

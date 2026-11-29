@@ -42,13 +42,13 @@ const COLUMN_HINTS: Record<string, ColumnHint> = {
     title: 'Backup bet',
     beginner:
       'Your hedge position. If main bet loses, this one wins — guaranteeing you get $1 back.',
-    pro: "Covers the main bet's failure case. Combined cost < $1 = arbitrage.",
+    pro: "Covers the main bet's failure case. A combined ask under $1 is not enough on its own: fees can still make the net return negative.",
   },
   confidence: {
     title: 'AI confidence',
     beginner:
       'How confident the AI is that this strategy is logically valid (events truly cover all outcomes).',
-    pro: 'Primary sort key. 80%+ is high confidence.',
+    pro: 'Display only: rows sort by tier, then net return. 80%+ is high confidence.',
   },
   cost: {
     title: 'Total cost',

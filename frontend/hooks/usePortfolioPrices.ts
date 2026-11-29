@@ -413,12 +413,13 @@ export function usePortfolioPrices(
         clearTimeout(wsTimeoutRef.current)
       }
       wsTimeoutRef.current = setTimeout(() => {
-        // Only trigger if this is still the current WebSocket and component is mounted
+        // Only trigger if this is still the current WebSocket and component is mounted.
+        // Applies to background retries too (wsFailedRef already true), so a
+        // retry stuck in CONNECTING is closed and the next one gets scheduled.
         if (
           wsRef.current === ws &&
           mountedRef.current &&
-          ws.readyState !== WebSocket.OPEN &&
-          !wsFailedRef.current
+          ws.readyState !== WebSocket.OPEN
         ) {
           console.log(
             'WebSocket connection timeout - falling back to REST polling'
