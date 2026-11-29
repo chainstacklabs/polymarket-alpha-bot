@@ -22,7 +22,7 @@ Enter a hedged pair position (target + cover) from a detected alphapoly portfoli
 4. **Estimate** (required) — `POST /trading/buy-pair/estimate`; show result to user; stop if `sufficient_balance: false`
 5. **Confirm** — require explicit user approval before proceeding
 6. **Execute** — `POST /trading/buy-pair`; check `success: true` on both legs; surface any `warnings`
-7. **Record** — the position is recorded automatically for every leg whose split went through
+7. **Record** — the position is recorded automatically for every leg whose split went through. If a warning says it couldn't be recorded, the tokens are still in the deposit wallet: save both legs' `split_tx` and tell the user; never repeat the buy to get the record, that buys again
 
 For full request/response schemas, see [api-reference.md](api-reference.md).
 
