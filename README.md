@@ -102,7 +102,7 @@ Without `make`: `cd backend && uv sync && uv run python -m uvicorn server.main:a
 
 ## Agentic coding
 
-- **[`CLAUDE.md`](CLAUDE.md)** — project context, commands, conventions, and API routes. [`AGENTS.md`](AGENTS.md) links to it for Codex, Cursor, Copilot, and others.
+- **[`AGENTS.md`](AGENTS.md)** — project context, gotchas, and conventions for Claude Code, Codex, Cursor, Copilot, and others.
 - **`.claude/hooks/`** — Claude Code hooks: lint on every edit, and a block on edits to `.env`, `data/`, and key files.
 - **`.claude/skills/`** — [Agent Skills](https://agentskills.io/home) for working with the app:
 
