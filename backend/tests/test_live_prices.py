@@ -265,6 +265,62 @@ def test_resolver_batches_skips_closed_and_uses_event_ids(monkeypatch, tmp_path)
     assert resolver.get_token_metadata("31")["event_id"] == "group3"  # fallback
 
 
+def _gamma_keyset(monkeypatch, failing=(), paused=()):
+    """Patch Gamma: batches containing a `failing` id exhaust their retries;
+    `paused` markets are open but not accepting orders."""
+
+    async def fake_fetch(client, url, params=None):
+        ids = [v for k, v in params if k == "id"]
+        if any(i in failing for i in ids):
+            raise tr_module.TransientError("exhausted retries")
+        markets = [_gamma_market(i) for i in ids]
+        for m in markets:
+            if m["id"] in paused:
+                m["acceptingOrders"] = False
+        return {"markets": markets}
+
+    monkeypatch.setattr(tr_module, "fetch_json_with_retry", fake_fetch)
+
+
+def test_failed_batch_keeps_its_subscriptions_and_is_retried(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    monkeypatch.setattr(tr_module, "KEYSET_BATCH", 2)
+    resolver = tr_module.TokenResolver()
+    markets = {i: None for i in ("1", "2", "3", "4")}
+
+    _gamma_keyset(monkeypatch)
+    asyncio.run(resolver._fetch_token_map(markets))
+    assert not resolver.should_refresh()
+
+    _gamma_keyset(monkeypatch, failing={"1"})  # batch [1, 2] fails
+    asyncio.run(resolver._fetch_token_map(markets))
+    assert set(resolver.get_all_market_tokens()) == {"1", "2", "3", "4"}
+    monkeypatch.setattr(tr_module, "FAILED_BATCH_RETRY_SECONDS", 0)
+    assert resolver.should_refresh()  # retried without a file change
+
+    _gamma_keyset(monkeypatch)
+    asyncio.run(resolver._fetch_token_map(markets))
+    assert not resolver.should_refresh()
+
+
+def test_paused_markets_are_rechecked_until_they_trade(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    resolver = tr_module.TokenResolver()
+    markets = {"1": None, "2": None}
+
+    _gamma_keyset(monkeypatch, paused={"2"})
+    asyncio.run(resolver._fetch_token_map(markets))
+    assert set(resolver.get_all_market_tokens()) == {"1"}  # 2 not subscribed
+    assert not resolver.should_refresh()
+    monkeypatch.setattr(tr_module, "UNTRADEABLE_RECHECK_SECONDS", 0)
+    assert resolver.should_refresh()
+
+    _gamma_keyset(monkeypatch)
+    asyncio.run(resolver._fetch_token_map(markets))
+    assert set(resolver.get_all_market_tokens()) == {"1", "2"}
+    assert not resolver.should_refresh()
+
+
 def test_resolver_includes_open_position_markets(monkeypatch, tmp_path):
     monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
     _write(tmp_path, [_portfolio("a", "t", "c", target_group_id="G")])

@@ -6,11 +6,13 @@ Token IDs are required for subscribing to the CLOB WebSocket.
 
 Markets are fetched in batches of 50 from /markets/keyset (bounded
 concurrency), which also leaves closed markets out, so dead books are never
-subscribed.
+subscribed. A batch that fails keeps its markets' current subscriptions and
+is retried soon; open markets not accepting orders are rechecked now and then.
 """
 
 import asyncio
 import json
+import time
 
 import httpx
 from loguru import logger
@@ -26,6 +28,8 @@ REQUEST_TIMEOUT = 10.0
 TOP_PORTFOLIOS = 200  # Markets of the best-ranked portfolios get live prices
 KEYSET_BATCH = 50  # /markets/keyset ids per request (keeps URLs short)
 MAX_CONCURRENT_FETCHES = 8
+FAILED_BATCH_RETRY_SECONDS = 30  # Refetch after a batch exhausted its retries
+UNTRADEABLE_RECHECK_SECONDS = 300  # Recheck open markets not accepting orders
 
 
 def _is_tradeable(market: dict) -> bool:
@@ -71,6 +75,11 @@ class TokenResolver:
         # File modification times for change detection
         self._portfolios_mtime: float | None = None
         self._positions_mtime: float | None = None
+
+        # Set by the last fetch: refetch on a timer, not only on file changes
+        self._fetched_at = 0.0
+        self._has_failed_batches = False
+        self._has_paused_markets = False
 
         self._running = False
 
@@ -118,6 +127,12 @@ class TokenResolver:
         """Check if token mapping needs refresh (portfolios/positions changed)."""
         # First load or no tokens
         if not self._token_map:
+            return True
+
+        age = time.monotonic() - self._fetched_at
+        if self._has_failed_batches and age >= FAILED_BATCH_RETRY_SECONDS:
+            return True
+        if self._has_paused_markets and age >= UNTRADEABLE_RECHECK_SECONDS:
             return True
 
         for path, seen in (
@@ -199,10 +214,11 @@ class TokenResolver:
 
     async def _fetch_markets(
         self, client: httpx.AsyncClient, batch: list[str]
-    ) -> list[dict]:
+    ) -> list[dict] | None:
         """One /markets/keyset call for up to KEYSET_BATCH market IDs.
 
-        Gamma's keyset endpoint leaves closed markets out by default.
+        Gamma's keyset endpoint leaves closed markets out by default. None
+        if the call failed (unlike an empty answer).
         """
         try:
             payload = await fetch_json_with_retry(
@@ -217,7 +233,7 @@ class TokenResolver:
             PermanentError,
         ) as e:
             logger.warning(f"Error fetching markets {batch[:3]}...: {e}")
-            return []
+            return None
         if isinstance(payload, dict):
             return payload.get("markets", []) or []
         return payload if isinstance(payload, list) else []
@@ -233,19 +249,21 @@ class TokenResolver:
 
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
 
-            async def fetch(batch: list[str]) -> list[dict]:
+            async def fetch(batch: list[str]) -> list[dict] | None:
                 async with semaphore:
                     return await self._fetch_markets(client, batch)
 
             results = await asyncio.gather(*(fetch(b) for b in batches))
 
         skipped_closed = 0
-        for market in (m for batch in results for m in batch):
+        paused = 0
+        for market in (m for batch in results for m in batch or []):
             market_id = str(market.get("id", ""))
             if market_id not in market_events:
                 continue
             if not _is_tradeable(market):
                 skipped_closed += 1
+                paused += market.get("closed") is not True
                 continue
 
             # v1 clobTokenIds / v2 positionIds, chosen by version; the
@@ -288,9 +306,25 @@ class TokenResolver:
 
             new_market_to_tokens[market_id] = [yes_token, no_token]
 
+        # A failed batch keeps its markets' current subscriptions until a
+        # retry gets an answer
+        failed_ids = [
+            mid for batch, got in zip(batches, results) if got is None for mid in batch
+        ]
+        for market_id in failed_ids:
+            tokens = self._market_to_tokens.get(market_id)
+            if tokens and market_id not in new_market_to_tokens:
+                new_market_to_tokens[market_id] = tokens
+                for token in tokens:
+                    if token in self._token_map:
+                        new_token_map[token] = self._token_map[token]
+
         # Update maps
         self._token_map = new_token_map
         self._market_to_tokens = new_market_to_tokens
+        self._fetched_at = time.monotonic()
+        self._has_failed_batches = bool(failed_ids)
+        self._has_paused_markets = paused > 0
 
         missing = len(market_events) - len(new_market_to_tokens) - skipped_closed
         logger.info(
