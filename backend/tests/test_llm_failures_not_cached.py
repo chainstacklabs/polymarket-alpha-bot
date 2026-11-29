@@ -6,6 +6,7 @@ parsed reply is cached; failures are retried on the next run.
 """
 
 import asyncio
+import json
 import os
 
 import httpx
@@ -334,3 +335,31 @@ def test_invalid_verdicts_are_cached_and_missing_ones_retried(state, monkeypatch
     validated, _ = asyncio.run(validate.validate_pairs(pairs, state, "m"))
     assert sent == [["a", "b", "c"], ["c"]]
     assert [p["pair_id"] for p in validated] == ["a"]
+
+
+def test_entries_without_an_explicit_verdict_are_retried(state, monkeypatch):
+    class Partial:
+        model = "m"
+
+        async def complete(self, *args, **kwargs):
+            return json.dumps(
+                {
+                    "validations": [
+                        {"pair_id": "a"},  # no verdict
+                        {"pair_id": "b", "is_valid": "yes"},  # not a boolean
+                        {"pair_id": "c", "is_valid": True},  # positive, no score
+                        {"pair_id": "d", "is_valid": False},  # explicit negative
+                        {"pair_id": "e", "is_valid": True, "viability_score": 0.9},
+                    ]
+                }
+            )
+
+    monkeypatch.setattr(validate, "get_llm_client", lambda model=None: Partial())
+    pairs = [_pair(p) for p in "abcde"]
+    validated, summary = asyncio.run(validate.validate_pairs(pairs, state, "m"))
+
+    assert [p["pair_id"] for p in validated] == ["e"]
+    assert summary["rejection_reasons"]["llm_failed"] == 3
+    for pair_id in "abc":
+        assert state.get_validated_pair(pair_id) is None
+    assert state.get_validated_pair("d")["is_valid"] is False

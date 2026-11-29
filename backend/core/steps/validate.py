@@ -494,6 +494,22 @@ HEDGE LOGIC: When target_{pair["target_position"]} loses, cover should pay out.
 # =============================================================================
 
 
+def is_explicit_verdict(entry: object) -> bool:
+    """A reply entry with a pair_id and a boolean is_valid; a positive one
+    also needs a numeric viability_score. Anything else isn't cached, so the
+    pair is retried; an explicit negative is kept even without a score."""
+    if not isinstance(entry, dict) or not entry.get("pair_id"):
+        return False
+    if not isinstance(entry.get("is_valid"), bool):
+        return False
+    if entry["is_valid"]:
+        try:
+            float(entry.get("viability_score"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 async def validate_batch(
     pairs: list[dict],
     llm_model: str,
@@ -525,7 +541,7 @@ async def validate_batch(
         return {
             str(v["pair_id"]): v
             for v in result["validations"]
-            if isinstance(v, dict) and v.get("pair_id")
+            if is_explicit_verdict(v)
         }
 
     except LLMAuthError:
