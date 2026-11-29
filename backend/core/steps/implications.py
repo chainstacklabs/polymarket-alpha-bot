@@ -23,7 +23,7 @@ How it works:
 """
 
 import asyncio
-from typing import Callable
+from typing import Callable, TypeGuard
 
 from loguru import logger
 
@@ -212,6 +212,19 @@ def match_title_to_group(
 # =============================================================================
 
 
+def is_implication_reply(reply: object) -> TypeGuard[dict]:
+    """A complete reply: both relationship lists, each a list of objects.
+
+    Anything else (an error object, a missing or malformed list) is not
+    cached, so the group is retried; two empty lists are a real answer.
+    """
+    return isinstance(reply, dict) and all(
+        isinstance(reply.get(key), list)
+        and all(isinstance(item, dict) for item in reply[key])
+        for key in ("implied_by", "implies")
+    )
+
+
 def derive_covers(
     llm_result: dict,
     target_group: dict,
@@ -371,7 +384,7 @@ async def extract_implications(
             continue
 
         llm_result = extract_json_from_response(str(response))
-        if not llm_result:
+        if not is_implication_reply(llm_result):
             logger.warning("  Failed to parse LLM response (not cached)")
             continue
 
@@ -480,7 +493,7 @@ async def extract_implications_batch(
                     )
 
                     llm_result = extract_json_from_response(str(response))
-                    if llm_result:
+                    if is_implication_reply(llm_result):
                         result = derive_covers(
                             llm_result,
                             target_group,

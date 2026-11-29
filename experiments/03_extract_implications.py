@@ -24,8 +24,9 @@ HOW IT WORKS (mirrors backend/core/steps/implications.py)
     4. derive_covers() matches titles back to groups and gives each cover
        probability 0.98 ("necessary") plus its bracket_alignment.
     Production caches parsed replies in SQLite; this script processes every
-    group. A failed call (timeout, HTTP error, empty or unparseable reply) is
-    not cached in production (the group is retried next run), so here it is
+    group. A failed call (timeout, HTTP error, empty, unparseable or
+    incomplete reply) is not cached in production (the group is retried next
+    run), so here it is
     left out of implications.json and counted as "failed" in the summary.
     Output is sorted by group_id, like state.get_all_implications().
 
@@ -56,6 +57,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TypeGuard
 
 import httpx
 from dotenv import load_dotenv
@@ -356,6 +358,20 @@ def make_cover(
     }
 
 
+def is_implication_reply(reply: object) -> TypeGuard[dict]:
+    """A complete reply: both relationship lists, each a list of objects.
+
+    Anything else (an error object, a missing or malformed list) counts as a
+    failure (production caches nothing and retries the group); two empty
+    lists are a real answer.
+    """
+    return isinstance(reply, dict) and all(
+        isinstance(reply.get(key), list)
+        and all(isinstance(item, dict) for item in reply[key])
+        for key in ("implied_by", "implies")
+    )
+
+
 def derive_covers(
     llm_result: dict,
     target_group: dict,
@@ -432,7 +448,7 @@ async def extract_all(
                             complete(client, model, prompt), timeout=ATTEMPT_TIMEOUT
                         )
                         parsed = extract_json_from_response(str(reply))
-                        if parsed:
+                        if is_implication_reply(parsed):
                             result = derive_covers(
                                 parsed, target, by_title, by_title_lower
                             )

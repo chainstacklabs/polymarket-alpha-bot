@@ -203,6 +203,39 @@ def test_failed_implication_is_not_cached(state, monkeypatch, failure):
     assert state.get_group_ids_without_implications(["g1", "g2"]) == {"g1"}
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"error": "temporarily unavailable"}',
+        '{"implied_by": []}',
+        '{"implied_by": [], "implies": "none"}',
+        '{"implied_by": ["Election called"], "implies": []}',
+    ],
+)
+@pytest.mark.parametrize("serial", [False, True])
+def test_reply_without_both_relationship_lists_is_not_cached(
+    state, monkeypatch, reply, serial
+):
+    fake = FakeLLM({"Election held": reply, "Election called": GOOD})
+    monkeypatch.setattr(implications, "get_llm_client", lambda model=None: fake)
+    extract = (
+        implications.extract_implications
+        if serial
+        else implications.extract_implications_batch
+    )
+    asyncio.run(extract(GROUPS, GROUPS, state, "m"))
+    assert state.get_implication("g1") is None
+    assert state.get_implication("g2") is not None
+
+
+def test_reply_with_no_relationships_is_cached(state, monkeypatch):
+    none = '{"implied_by": [], "implies": []}'
+    fake = FakeLLM({"Election held": none, "Election called": none})
+    monkeypatch.setattr(implications, "get_llm_client", lambda model=None: fake)
+    asyncio.run(implications.extract_implications_batch(GROUPS, GROUPS, state, "m"))
+    assert state.get_implication("g1")["yes_covered_by"] == []
+
+
 def test_parsed_implication_is_cached(state, monkeypatch):
     fake = FakeLLM({"Election held": GOOD, "Election called": GOOD})
     monkeypatch.setattr(implications, "get_llm_client", lambda model=None: fake)
