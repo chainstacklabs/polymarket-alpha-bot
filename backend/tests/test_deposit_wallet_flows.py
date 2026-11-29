@@ -46,6 +46,7 @@ def _client_for_trading() -> MagicMock:
     client.place_market_order.return_value = _accepted_order()
     client.is_gasless_ready.return_value = True
     client.wallet = "0xDeposit"
+    client.signer = "0xEOA"
     return client
 
 
@@ -196,7 +197,9 @@ def test_deploy_deposit_wallet_persists_and_sets_approvals():
 
     client.execute_transaction.assert_called_once()
     client.setup_trading_approvals.assert_not_called()
-    wallet.storage.set_deposit_wallet.assert_called_once_with("0xDeposit")
+    wallet.storage.set_deposit_wallet.assert_called_once_with(
+        "0xDeposit", owner="0xEOA"
+    )
     assert deposit == "0xDeposit"
     client.close.assert_called_once()  # each client holds HTTP connections
 
@@ -230,7 +233,9 @@ def test_deploy_tolerates_failed_approvals():
     with patch("core.trading.secure_client.get_secure_client", return_value=client):
         deposit = wallet.deploy_deposit_wallet()  # must NOT raise
 
-    wallet.storage.set_deposit_wallet.assert_called_once_with("0xDeposit")
+    wallet.storage.set_deposit_wallet.assert_called_once_with(
+        "0xDeposit", owner="0xEOA"
+    )
     assert deposit == "0xDeposit"
 
 

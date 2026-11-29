@@ -90,11 +90,20 @@ class WalletStorage:
         data["relayer_address"] = relayer_address
         return self._write(data)
 
-    def set_deposit_wallet(self, deposit_wallet_address: str) -> WalletData:
-        """Persist the (public) derived deposit-wallet address."""
+    def set_deposit_wallet(self, deposit_wallet_address: str, owner: str) -> WalletData:
+        """Persist the (public) derived deposit-wallet address of `owner`'s key.
+
+        Refuses if the stored wallet is no longer `owner` (replaced while a
+        deploy waited on the relayer): its key wouldn't control that address.
+        """
         data = self.load()
         if not data:
             raise ValueError("No wallet found")
+        if data["address"].lower() != str(owner).lower():
+            raise ValueError(
+                "The wallet changed while its deposit wallet was being set up; "
+                "nothing was saved. Unlock the current wallet and deploy again."
+            )
         data["deposit_wallet_address"] = deposit_wallet_address
         return self._write(data)
 
