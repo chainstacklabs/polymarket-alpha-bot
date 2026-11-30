@@ -271,9 +271,16 @@ class PortfolioService:
         for market_id, data in market_prices.items():
             self._latest_prices[market_id] = data
 
-        # Reload from disk periodically to pick up pipeline changes
+        # Reload from disk periodically to pick up pipeline changes. The reload
+        # already applies these quotes, so what clients have is kept to diff
+        # against: the per-portfolio check below would find nothing new.
+        before: dict | None = None
         if self.should_reload():
+            last_load = self._last_load
+            snapshot = {p.get("pair_id"): p for p in self._portfolios}
             self.load_portfolios()
+            if self._last_load != last_load:
+                before = snapshot
 
         # Any content change clients haven't seen yet -> full reload, even if
         # the count is unchanged or another caller did the reload.
@@ -290,6 +297,9 @@ class PortfolioService:
 
         if not self._portfolios:
             return PortfolioDelta()
+
+        if before is not None:
+            return self._diff_against(before)
 
         delta = PortfolioDelta()
         affected_indices: set[int] = set()
@@ -325,6 +335,26 @@ class PortfolioService:
                 f"{len(delta.tier_changes)} tier changes"
             )
 
+        return delta
+
+    def _diff_against(self, before: dict) -> PortfolioDelta:
+        """Portfolios that differ from what clients had (`before`, by pair ID)."""
+        delta = PortfolioDelta()
+        for portfolio in self._portfolios:
+            old = before.get(portfolio.get("pair_id"))
+            if old == portfolio:
+                continue
+            delta.changed.append(portfolio)
+            old_tier = (old or {}).get("tier", 3)
+            if portfolio.get("tier", 3) != old_tier:
+                delta.tier_changes.append(
+                    {
+                        "pair_id": portfolio.get("pair_id"),
+                        "old_tier": old_tier,
+                        "new_tier": portfolio.get("tier", 3),
+                        "net_return": portfolio.get("net_return"),
+                    }
+                )
         return delta
 
     def _recalculate_portfolio(

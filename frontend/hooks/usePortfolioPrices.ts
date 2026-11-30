@@ -101,6 +101,10 @@ export function usePortfolioPrices(
   const statusRef = useRef<ConnectionStatus>(status) // Ref for stable callback identity
   const connectRef = useRef<() => void>(() => {}) // Lets the reconnect timer call the latest connect
   const wsRetryDelayRef = useRef(WS_RETRY_MIN) // Backoff for WS retries while polling
+  // Bumped on every WebSocket open: a REST poll started before it is older
+  // than the socket's snapshot and must not replace it, even after that
+  // socket closes again
+  const wsGenerationRef = useRef(0)
 
   // Keep statusRef in sync with status state
   useEffect(() => {
@@ -112,6 +116,7 @@ export function usePortfolioPrices(
   // that were causing the table to reload unnecessarily when connection status changed
   const fetchViaRest = useCallback(async () => {
     if (!mountedRef.current) return
+    const generation = wsGenerationRef.current
 
     try {
       const filters = filtersRef.current
@@ -125,7 +130,11 @@ export function usePortfolioPrices(
       const data = await res.json()
       // Once the WebSocket is open it owns the data: a poll that was still
       // in flight would put older rows back
-      if (!mountedRef.current || wsRef.current?.readyState === WebSocket.OPEN)
+      if (
+        !mountedRef.current ||
+        wsRef.current?.readyState === WebSocket.OPEN ||
+        generation !== wsGenerationRef.current
+      )
         return
       // API returns { data: { portfolios: [...] }, ... }
       const fetchedPortfolios = (data.data?.portfolios ||
@@ -149,7 +158,11 @@ export function usePortfolioPrices(
     } catch (e) {
       console.error('REST fetch failed:', e)
       // Prices on screen are now stale; don't keep showing "Live"
-      if (mountedRef.current && wsRef.current?.readyState !== WebSocket.OPEN) {
+      if (
+        mountedRef.current &&
+        wsRef.current?.readyState !== WebSocket.OPEN &&
+        generation === wsGenerationRef.current
+      ) {
         setStatus('error')
       }
     }
@@ -242,6 +255,7 @@ export function usePortfolioPrices(
           ws.close()
           return
         }
+        wsGenerationRef.current += 1
         setStatus('connected')
         wsFailedRef.current = false
         wsRetryDelayRef.current = WS_RETRY_MIN
