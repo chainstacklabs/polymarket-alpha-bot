@@ -325,6 +325,31 @@ def test_interrupted_retirement_is_finished(live, monkeypatch):
     assert again == {"skipped": True, "reason": "insufficient_markets"}
 
 
+def test_interrupted_retirement_of_a_closed_event_is_finished(live, monkeypatch):
+    # Discovery lists active events only: once C closes, its interrupted
+    # retirement must be finished without it.
+    _process(live, monkeypatch, _event("C", "Called", ["c1"]), Scripted())
+    _process(live, monkeypatch, _event("H", "Held", ["h1"]), Scripted())
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("killed after the inactive flag")
+
+    real = incremental.merge_and_save_portfolios
+    monkeypatch.setattr(incremental, "merge_and_save_portfolios", crash)
+    with pytest.raises(RuntimeError):
+        _process(live, monkeypatch, _empty_book(_event("C", "Called", ["c1"])), Scripted())
+    monkeypatch.setattr(incremental, "merge_and_save_portfolios", real)
+    assert _pairs(live) == {("h1", "c1")}
+
+    monkeypatch.setattr(
+        incremental, "load_state", lambda: PipelineState(db_path=live / "state.db")
+    )
+    done = incremental.resume_retirements_sync()
+    assert [d["group_id"] for d in done] == ["C"]
+    assert _pairs(live) == set()
+    assert incremental.resume_retirements_sync() == []  # marker cleared
+
+
 def test_failed_event_is_retried_even_if_its_markets_change_back(monkeypatch):
     results = iter(
         [{"case": "A", "validation_failed": 1}, {"case": "A", "portfolios": 0}]

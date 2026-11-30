@@ -1,6 +1,8 @@
 """Encrypted wallet file storage."""
 
 import json
+import os
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,8 +57,17 @@ class WalletStorage:
         return json.loads(self.path.read_text())
 
     def _write(self, data: WalletData) -> WalletData:
+        """Write via a temp file and an atomic rename: `load()` doesn't take
+        the lock, so it must never see a half-written file."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(data, indent=2))
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(data, indent=2))
+            os.replace(tmp, self.path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
         return data
 
     def save(
@@ -137,9 +148,3 @@ class WalletStorage:
             return None
         return decrypt_private_key(enc, salt, password)
 
-    def delete(self) -> bool:
-        """Delete wallet file."""
-        if self.exists():
-            self.path.unlink()
-            return True
-        return False

@@ -770,6 +770,14 @@ class PipelineState:
         )
         self.conn.commit()
 
+    def get_metadata_keys(self, prefix: str) -> list[str]:
+        """Metadata keys starting with `prefix`."""
+        cursor = self.conn.execute(
+            "SELECT key FROM metadata WHERE substr(key, 1, ?) = ?",
+            (len(prefix), prefix),
+        )
+        return [row[0] for row in cursor.fetchall()]
+
     def delete_metadata(self, key: str) -> None:
         """Remove a metadata value (no-op if absent)."""
         self.conn.execute("DELETE FROM metadata WHERE key = ?", (key,))

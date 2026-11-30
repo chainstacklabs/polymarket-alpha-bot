@@ -118,18 +118,20 @@ def _trade_status(raw: object) -> str:
     return status.removeprefix("TRADE_STATUS_")
 
 
-def matched_gross(client, order) -> Optional[tuple[float, float]]:
-    """(shares, pUSD before fees) a matched SELL order settled, from its trades.
+def matched_fills(client, order) -> Optional[list[tuple[float, float]]]:
+    """(shares, price) of each CONFIRMED fill of a matched SELL order.
 
     Each resting order it hit pays its own price; one on the other outcome
     token (matched by merging) pays 1 - its price. Only CONFIRMED trades
-    count: a FAILED one moved neither shares nor pUSD. None while any of its
-    trades is still settling, or when the trades can't be read or don't add
-    up to the order's matched size. The SDK may leave `associate_trades`
-    empty: then the account's trades on the order's token are searched.
+    count: a FAILED one moved neither shares nor pUSD (all failed: []).
+    None while any of its trades is still settling, or when the trades can't
+    be read or don't add up to the order's matched size. The SDK may leave
+    `associate_trades` empty: then the account's trades on the order's token
+    are searched.
     """
     matched = float(order.size_matched)
-    found = shares = total = 0.0
+    found = 0.0
+    confirmed: list[tuple[float, float]] = []
     if order.associate_trades:
         queries = [{"id": trade_id} for trade_id in order.associate_trades]
     else:
@@ -153,22 +155,23 @@ def matched_gross(client, order) -> Optional[tuple[float, float]]:
                             fills.append((amount, price))
                     else:
                         fills = [(float(trade.size), float(trade.price))]
-                    for amount, price in fills:
-                        found += amount
-                        if status == "CONFIRMED":
-                            total += amount * price
-                            shares += amount
+                    found += sum(amount for amount, _ in fills)
+                    if status == "CONFIRMED":
+                        confirmed += fills
                 if not order.associate_trades and found >= matched - 0.01:
                     break  # all its shares found; skip older pages
     except Exception:
         return None
     if found <= 0 or abs(found - matched) > 0.01:
         return None
-    return shares, total
+    return confirmed
 
 
-def _settled_fill(client, order_id: str) -> Optional[tuple[float, float, str]]:
-    """One look at an order: (shares, gross pUSD, status) once it settled.
+Fills = list[tuple[float, float]]  # (shares, price) per fill
+
+
+def _settled_fill(client, order_id: str) -> Optional[tuple[Fills, str]]:
+    """One look at an order: (its confirmed fills, status) once it settled.
 
     None while it is live/delayed or not visible yet, and also when it
     matched but its trades are still settling or can't be read: the order's
@@ -186,19 +189,18 @@ def _settled_fill(client, order_id: str) -> Optional[tuple[float, float, str]]:
     if status in ("LIVE", "DELAYED"):
         return None
     if float(order.size_matched) <= 0:
-        return 0.0, 0.0, status.lower()
-    fill = matched_gross(client, order)
-    if fill is None:
+        return [], status.lower()
+    fills = matched_fills(client, order)
+    if fills is None:
         logger.warning(f"Order {order_id} matched; its trades aren't settled yet")
         return None
-    shares, gross = fill
-    if shares <= 0:
-        return 0.0, 0.0, "failed"
-    return shares, gross, status.lower()
+    if not fills:
+        return [], "failed"
+    return fills, status.lower()
 
 
-def _await_delayed_fill(client, order_id: str) -> Optional[tuple[float, float, str]]:
-    """Poll a delayed order until it settles: (shares, gross pUSD, status).
+def _await_delayed_fill(client, order_id: str) -> Optional[tuple[Fills, str]]:
+    """Poll a delayed order until it settles: (confirmed fills, status).
 
     None if it is still unresolved after DELAYED_FILL_TIMEOUT_S (see
     `_settled_fill`).
@@ -213,8 +215,11 @@ def _await_delayed_fill(client, order_id: str) -> Optional[tuple[float, float, s
         _sleep(DELAYED_FILL_POLL_S)
 
 
-def _net_proceeds(shares: float, gross: float, fee_market: Optional[dict]) -> float:
-    fee = taker_fee(shares, gross / shares, fee_market or {})
+def _net_proceeds(fills: Fills, fee_market: Optional[dict]) -> float:
+    """pUSD the fills paid in: the fee is per fill, since it isn't linear in
+    price (one fee at the average price would overstate it)."""
+    gross = sum(shares * price for shares, price in fills)
+    fee = sum(taker_fee(shares, price, fee_market or {}) for shares, price in fills)
     return round(gross - fee, 6)
 
 
@@ -229,8 +234,8 @@ def resolve_order(
     fill = _settled_fill(client, order_id)
     if fill is None:
         return None
-    shares, gross, status = fill
-    if shares <= 0:
+    fills, status = fill
+    if not fills:
         return ClobSell(
             order_id=order_id,
             status=status,
@@ -238,8 +243,8 @@ def resolve_order(
         )
     return ClobSell(
         order_id=order_id,
-        filled=shares,
-        proceeds=_net_proceeds(shares, gross, fee_market),
+        filled=sum(shares for shares, _ in fills),
+        proceeds=_net_proceeds(fills, fee_market),
         status=status,
     )
 
@@ -303,6 +308,8 @@ def sell_via_clob(
         status = raw_status.lower() if isinstance(raw_status, str) else None
         filled = float(resp.making_amount or 0)
         gross = float(resp.taking_amount or 0)
+        # The response gives totals only: the fee is taken at their average
+        fills = [(filled, gross / filled)] if filled > 0 else []
         if filled <= 0:
             # "delayed" orders come back with empty amounts: ask for the fill.
             fill = _await_delayed_fill(client, order_id)
@@ -315,7 +322,9 @@ def sell_via_clob(
                 return ClobSell(
                     order_id=order_id, error=msg, pending=True, status=status
                 )
-            filled, gross, status = fill
+            fills, status = fill
+            filled = sum(shares for shares, _ in fills)
+            gross = sum(shares * price for shares, price in fills)
             logger.info(
                 f"Delayed order {order_id} settled {status}: {filled} shares, "
                 f"{gross:.4f} pUSD before fees (from its trades)"
@@ -324,7 +333,7 @@ def sell_via_clob(
                 msg = f"Order {order_id} ended {status} without a fill"
                 logger.error(f"CLOB sell unfilled: {msg}")
                 return ClobSell(order_id=order_id, error=msg, status=status)
-        proceeds = _net_proceeds(filled, gross, fee_market)
+        proceeds = _net_proceeds(fills, fee_market)
         logger.info(
             f"CLOB sigtype-3 sell (min_price={min_price}): {order_id} "
             f"filled={filled} proceeds={proceeds} (fee {gross - proceeds:.4f})"

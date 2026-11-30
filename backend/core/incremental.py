@@ -81,13 +81,45 @@ def market_ids(group: dict | None) -> set[str]:
     return {str(m["id"]) for m in (group or {}).get("markets", [])}
 
 
+PENDING_PREFIX = "incremental_pending:"
+
+
 def pending_key(group_id: str) -> str:
     """Metadata key set while a group's incremental processing is unfinished.
 
     Its value lists the markets that left the group and whose portfolios
     still have to be dropped, so a retry after an interruption drops them too.
     """
-    return f"incremental_pending:{group_id}"
+    return f"{PENDING_PREFIX}{group_id}"
+
+
+def pending_group_ids(state: PipelineState) -> list[str]:
+    """Groups whose incremental processing is unfinished."""
+    return [
+        key.removeprefix(PENDING_PREFIX)
+        for key in state.get_metadata_keys(PENDING_PREFIX)
+    ]
+
+
+def resume_retirements_sync() -> list[dict]:
+    """Finish retirements an earlier run left unfinished (pending marker on an
+    inactive group). Run every poll: once an event closes, discovery (active
+    events only) never returns it, so nothing else would finish them.
+    """
+    state = load_state()
+    done = []
+    try:
+        active = {g["group_id"] for g in state.get_active_groups()}
+        for group_id in pending_group_ids(state):
+            if group_id in active or state.get_group(group_id) is None:
+                continue
+            try:
+                done.append(_retire_group(group_id, state))
+            except Exception as e:  # retried next poll; discovery still runs
+                logger.warning(f"Retiring group {group_id} failed again: {e}")
+        return done
+    finally:
+        state.close()
 
 
 def pending_dropped(state: PipelineState, group_id: str) -> set[str]:

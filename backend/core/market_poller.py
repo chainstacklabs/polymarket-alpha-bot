@@ -33,7 +33,12 @@ import httpx
 from loguru import logger
 
 from core.http_retry import fetch_json_with_retry
-from core.incremental import market_ids, pending_key, process_new_event_sync
+from core.incremental import (
+    market_ids,
+    pending_group_ids,
+    process_new_event_sync,
+    resume_retirements_sync,
+)
 from core.markets import is_supported_version
 from core.paths import GAMMA_API_BASE_URL
 from core.state import load_state
@@ -116,9 +121,8 @@ def _load_seen_events() -> dict[str, set[str] | None]:
             g["group_id"]: None if g["group_id"] in unfinished else market_ids(g)
             for g in groups
         }
-        for g in state.get_all_groups():
-            if state.get_metadata(pending_key(g["group_id"])) is not None:
-                seen[g["group_id"]] = None
+        for group_id in pending_group_ids(state):
+            seen[group_id] = None
         return seen
     finally:
         state.close()
@@ -314,6 +318,11 @@ class MarketPollingService:
         }
         if self._tag_id:
             params["tag_id"] = self._tag_id
+
+        # Interrupted retirements first: a closed event never comes back
+        # from discovery below
+        for done in await asyncio.to_thread(resume_retirements_sync):
+            logger.info(f"Finished retiring group {done.get('group_id')}")
 
         # Fetch events
         events_raw = await fetch_json_with_retry(client, "/events/keyset", params)

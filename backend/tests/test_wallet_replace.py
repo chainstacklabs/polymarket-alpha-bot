@@ -158,8 +158,13 @@ def test_replace_waits_for_a_deposit_address_write_in_progress(tmp_path):
     wm = _manager(tmp_path)
     old = wm.generate("pw-old-123")
     storage = wm.storage
-    in_write, release = threading.Event(), threading.Event()
-    real_write = storage._write
+    in_write, release, archived = threading.Event(), threading.Event(), threading.Event()
+    real_write, real_archive = storage._write, storage.archive
+
+    def archive_and_signal():
+        backup = real_archive()
+        archived.set()
+        return backup
 
     def paused_write(data):
         if threading.current_thread().name == "deploy":
@@ -168,6 +173,7 @@ def test_replace_waits_for_a_deposit_address_write_in_progress(tmp_path):
         return real_write(data)
 
     storage._write = paused_write
+    storage.archive = archive_and_signal
     deploy = threading.Thread(
         target=storage.set_deposit_wallet, args=("0xDepositOfA", old), name="deploy"
     )
@@ -178,10 +184,15 @@ def test_replace_waits_for_a_deposit_address_write_in_progress(tmp_path):
         target=lambda: (wm.replace(), wm.generate("pw-new-123")), name="replace"
     )
     replacer.start()
-    replacer.join(0.3)  # it must wait for the write in progress
-    release.set()
+    replacer.join(0.3)
+    try:
+        assert not archived.is_set()  # it waits for the write in progress
+    finally:
+        release.set()
     deploy.join(2)
     replacer.join(5)
+    assert archived.is_set()
+    assert not deploy.is_alive() and not replacer.is_alive()
 
     new = storage.load()
     assert new["address"] != old  # B's file survived

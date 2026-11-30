@@ -7,9 +7,16 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from core.trading.clob import matched_gross
+from core.trading.clob import _net_proceeds, matched_fills
 
 TOKEN = "111"
+
+
+def matched_gross(client, order):
+    fills = matched_fills(client, order)
+    if fills is None:
+        return None
+    return sum(a for a, _ in fills), sum(a * p for a, p in fills)
 
 
 def _client(trades):
@@ -85,3 +92,11 @@ def test_failed_trade_is_not_counted_as_sold():
 def test_trade_still_settling_keeps_the_fill_unresolved(status):
     trade = NS(id="t1", status=status, taker_order_id="0xorder", size=5, price=0.38, maker_orders=[_maker(0.38, 5)])
     assert matched_gross(_client([trade]), _order(("t1",))) is None
+
+
+def test_fee_is_charged_per_fill():
+    # 5 at 0.20 and 5 at 0.80, rate 0.05: fee 5*0.05*0.16 twice = 0.08, not
+    # 10*0.05*0.25 = 0.125 at the 0.50 average price.
+    market = {"feesEnabled": True, "feeSchedule": {"rate": 0.05, "exponent": 1}}
+    assert _net_proceeds([(5, 0.2), (5, 0.8)], market) == pytest.approx(4.92)
+    assert _net_proceeds([(10, 0.5)], market) == pytest.approx(4.875)
