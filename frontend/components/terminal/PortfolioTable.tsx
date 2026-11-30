@@ -1,6 +1,6 @@
 'use client'
 
-import { useRef, useCallback, useEffect, useState, memo } from 'react'
+import { useRef, useCallback, useEffect, useMemo, useState, memo } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Portfolio } from '@/hooks/usePortfolioPrices'
 import { PriceChangeIndicator } from '@/components/PriceFlash'
@@ -30,7 +30,7 @@ const COLUMN_HINTS: Record<string, ColumnHint> = {
     title: 'Watchlist',
     beginner:
       'Click the star to track strategies you want to monitor. Pinned items stay at the top.',
-    pro: 'Persisted to localStorage, sorted by coverage within pinned group.',
+    pro: 'Persisted to localStorage, sorted by net return within the pinned group.',
   },
   target: {
     title: 'Main bet',
@@ -42,24 +42,25 @@ const COLUMN_HINTS: Record<string, ColumnHint> = {
     title: 'Backup bet',
     beginner:
       'Your hedge position. If main bet loses, this one wins — guaranteeing you get $1 back.',
-    pro: "Covers the main bet's failure case. Combined cost < $1 = arbitrage.",
+    pro: "Covers the main bet's failure case. A combined ask under $1 is not enough on its own: fees can still make the net return negative.",
   },
   confidence: {
     title: 'AI confidence',
     beginner:
       'How confident the AI is that this strategy is logically valid (events truly cover all outcomes).',
-    pro: 'Primary sort key. 80%+ is high confidence.',
+    pro: 'Display only: rows sort by tier, then net return. 80%+ is high confidence.',
   },
   cost: {
     title: 'Total cost',
     beginner:
-      'How much you need to invest to buy both positions. Lower is better.',
-    pro: 'Sum of main + backup prices. Cost < $1.00 = guaranteed profit potential.',
+      'Price of one share of each bet at the current ask. Lower is better.',
+    pro: 'Main ask + backup ask per share pair. A cost under $1.00 is not a guaranteed profit: the backup only pays if the logic holds.',
   },
   return: {
     title: 'Expected return',
-    beginner: 'Your profit if the strategy works. Green means profit.',
-    pro: 'Formula: (1 - total_cost) / total_cost × 100%.',
+    beginner:
+      'Expected profit after fees, as a percentage of what you pay. Green means profit.',
+    pro: 'expected_profit / total_cost × 100%, where expected_profit = expected payout − total_cost − fees per share pair.',
   },
 }
 
@@ -142,6 +143,11 @@ export function PortfolioTable({
   onSelect,
   onToggleFavorite,
 }: PortfolioTableProps) {
+  // Rows shown without a fresh quote: the footer must not call them live
+  const staleCount = useMemo(
+    () => portfolios.filter((p) => p.prices_live !== true).length,
+    [portfolios]
+  )
   const styles = densityStyles[density]
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const [scrollState, setScrollState] = useState({
@@ -274,7 +280,9 @@ export function PortfolioTable({
             {rowVirtualizer.getVirtualItems().map((virtualRow) => {
               const index = virtualRow.index
               const p = portfolios[index]
-              const isProfitable = p.expected_profit > 0.001
+              // expected_profit is $ per share pair; show it relative to cost
+              const returnPct =
+                p.total_cost > 0 ? (p.expected_profit / p.total_cost) * 100 : 0
               const viabilityPercent =
                 p.viability_score !== undefined
                   ? (p.viability_score * 100).toFixed(0)
@@ -403,10 +411,10 @@ export function PortfolioTable({
                   </div>
                   <div className={`${styles.cellPadding} w-[7%]`}>
                     <span
-                      className={`${styles.fontSize} font-mono font-medium ${isProfitable ? 'text-emerald' : 'text-rose'}`}
+                      className={`${styles.fontSize} font-mono font-medium ${returnPct > 0 ? 'text-emerald' : 'text-rose'}`}
                     >
-                      {isProfitable ? '+' : ''}
-                      {(p.expected_profit * 100).toFixed(1)}%
+                      {returnPct > 0 ? '+' : ''}
+                      {returnPct.toFixed(1)}%
                     </span>
                   </div>
                 </div>
@@ -423,9 +431,17 @@ export function PortfolioTable({
           {pinnedCount > 0 && (
             <span className="ml-2 text-amber">★ {pinnedCount} pinned</span>
           )}
-          {connected && (
-            <span className="ml-2 text-emerald">● Live prices</span>
-          )}
+          {connected &&
+            (staleCount === 0 ? (
+              <span className="ml-2 text-emerald">● Live prices</span>
+            ) : (
+              <span
+                className="ml-2 text-amber cursor-help"
+                title="These rows show their last known prices: no fresh quote for a leg (outside the live-priced top portfolios, or its feed dropped)"
+              >
+                ● Live prices · {staleCount} stale
+              </span>
+            ))}
           {selectedIndex >= 0 && (
             <span className="ml-2 text-cyan">
               • Row {selectedIndex + 1} selected

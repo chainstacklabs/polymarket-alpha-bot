@@ -46,6 +46,7 @@ def _client_for_trading() -> MagicMock:
     client.place_market_order.return_value = _accepted_order()
     client.is_gasless_ready.return_value = True
     client.wallet = "0xDeposit"
+    client.signer = "0xEOA"
     return client
 
 
@@ -87,7 +88,7 @@ def test_buy_skips_sell_below_min_order():
     wallet = MagicMock(spec=WalletManager)
     wallet.is_unlocked = True
     ex = TradingExecutor(wallet)
-    # Unwanted value = 1.0 * 0.5 = $0.50 < $1 minimum → sell skipped
+    # 1 share of NO < the market's 5-share minimum → sell skipped
     ex.get_market_info = MagicMock(return_value=_async(_market()))
 
     client = _client_for_trading()
@@ -196,8 +197,11 @@ def test_deploy_deposit_wallet_persists_and_sets_approvals():
 
     client.execute_transaction.assert_called_once()
     client.setup_trading_approvals.assert_not_called()
-    wallet.storage.set_deposit_wallet.assert_called_once_with("0xDeposit")
+    wallet.storage.set_deposit_wallet.assert_called_once_with(
+        "0xDeposit", owner="0xEOA"
+    )
     assert deposit == "0xDeposit"
+    client.close.assert_called_once()  # each client holds HTTP connections
 
 
 def test_approvals_sent_in_batches_of_four():
@@ -205,7 +209,7 @@ def test_approvals_sent_in_batches_of_four():
     client = _client_for_trading()
     client.get_trading_approvals_state.return_value = _missing_approvals(9, 8)
 
-    assert WalletManager._set_approvals(client) == 17
+    assert WalletManager._set_approvals(client, True) == 17
 
     sizes = [len(c.kwargs["calls"]) for c in client.execute_transaction.call_args_list]
     assert sizes == [4, 4, 4, 4, 1]
@@ -216,7 +220,7 @@ def test_no_approval_transaction_when_fully_approved():
     client = _client_for_trading()
     client.get_trading_approvals_state.return_value = _missing_approvals(0, 0)
 
-    assert WalletManager._set_approvals(client) == 0
+    assert WalletManager._set_approvals(client, True) == 0
     client.execute_transaction.assert_not_called()
 
 
@@ -229,7 +233,9 @@ def test_deploy_tolerates_failed_approvals():
     with patch("core.trading.secure_client.get_secure_client", return_value=client):
         deposit = wallet.deploy_deposit_wallet()  # must NOT raise
 
-    wallet.storage.set_deposit_wallet.assert_called_once_with("0xDeposit")
+    wallet.storage.set_deposit_wallet.assert_called_once_with(
+        "0xDeposit", owner="0xEOA"
+    )
     assert deposit == "0xDeposit"
 
 
@@ -242,6 +248,7 @@ def test_set_approvals_surfaces_relayer_errors():
     with patch("core.trading.secure_client.get_secure_client", return_value=client):
         with pytest.raises(RuntimeError, match="Cloudflare"):
             wallet.set_approvals()
+    client.close.assert_called_once()
 
 
 def _async(value):
@@ -276,9 +283,24 @@ def _patched_public_client(state=None, error: Exception | None = None):
 def test_check_approvals_uses_sdk_state_for_deposit_wallet():
     wallet = _manager_with_deposit("0xDeposit")
     ctx, client = _patched_public_client(state=MagicMock(is_fully_approved=True))
-    with ctx:
+    with ctx, patch("core.wallet.manager.neg_risk_adapter_approved", return_value=True):
         assert wallet.check_approvals() is True
     client.get_trading_approvals_state.assert_called_once_with(wallet="0xDeposit")
+
+
+def test_check_approvals_false_when_adapter_approval_missing_or_unreadable():
+    """The SDK's set omits the NegRiskAdapter; an RPC read that fails (None)
+    must not pass for approved."""
+    for adapter in (False, None):
+        wallet = _manager_with_deposit("0xDeposit")
+        ctx, _ = _patched_public_client(state=MagicMock(is_fully_approved=True))
+        with (
+            ctx,
+            patch(
+                "core.wallet.manager.neg_risk_adapter_approved", return_value=adapter
+            ),
+        ):
+            assert wallet.check_approvals() is False
 
 
 def test_check_approvals_false_when_sdk_reports_missing():
@@ -302,3 +324,16 @@ def test_sdk_autospec_rejects_unknown_kwargs():
     except TypeError:
         return
     raise AssertionError("autospec should reject kwargs the SDK doesn't accept")
+
+
+def test_set_approvals_adds_neg_risk_adapter_when_missing_or_unknown():
+    """The SDK's set omits it; selling on neg-risk markets needs it."""
+    from core.wallet.contracts import CONTRACTS
+
+    for state in (False, None):
+        client = _client_for_trading()
+        client.get_trading_approvals_state.return_value = _missing_approvals(0, 0)
+        assert WalletManager._set_approvals(client, state) == 1
+        (call,) = client.execute_transaction.call_args.kwargs["calls"]
+        assert CONTRACTS["NEG_RISK_ADAPTER"][2:].lower() in call.data.lower()
+        assert call.to.lower() == CONTRACTS["CTF"].lower()

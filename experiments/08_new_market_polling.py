@@ -1,10 +1,11 @@
 """
-08: Detect New Polymarket Events by Polling.
+08: Detect New Polymarket Events (and New Markets in Known Events) by Polling.
 
 WHAT IT DOES
     Polls the Gamma API for the newest events in a tag and logs the ones
-    not seen before. Mirrors backend/core/market_poller.py, minus the
-    processing (production runs process_new_event() on each new event).
+    not seen before, plus known events whose market set changed. Mirrors
+    backend/core/market_poller.py, minus the processing (production runs
+    process_new_event() on each new or changed event, in a worker thread).
 
 WHY WE NEED THIS
     The batch pipeline fetches once per run. Polling keeps portfolios fresh
@@ -19,9 +20,17 @@ HOW IT WORKS
        would almost never show new events)
     3. Keep active events with at least one active market on a supported
        protocol (version v1 or v2)
-    4. New = event ID not in the seen set. The first poll only fills the
-       seen set (production loads it from state). Production marks an event
-       seen only after it was processed; this demo marks it right away
+    4. Per event, the market IDs the pipeline would group (grouped_market_ids:
+       placeholders, markets without outcomePrices and markets with an
+       empty book on both sides dropped, as in build_group_from_event)
+    5. New = event ID not seen; changed = its market IDs differ from what was
+       seen. The first poll only fills the seen map (production loads it
+       from the finished active groups in state). Production marks an event
+       seen only after it was processed; this demo marks it right away. A
+       seen event that can no longer form a group is reported with no
+       markets (production retires its portfolios). Production also keeps
+       an event whose processing failed (or never finished) as seen-None,
+       a candidate on every poll until it succeeds
 
 INPUT
     https://gamma-api.polymarket.com (public, no auth)
@@ -38,6 +47,7 @@ import argparse
 import asyncio
 import json
 import logging
+import re
 import signal
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +66,10 @@ MIN_POLL_INTERVAL = 30  # never poll faster than this
 PAGE_SIZE = 200
 REQUEST_TIMEOUT = 30.0
 SUPPORTED_MARKET_VERSIONS = ("v1", "v2")
+
+# Grouping rules (copy of core/steps/groups.py)
+PLACEHOLDER_PATTERN = re.compile(r"^Person [A-Z]$")
+MIN_MARKETS_PER_GROUP = 1
 
 OUTPUT_DIR = Path(__file__).parent.parent / "data" / "08_new_market_polling"
 
@@ -117,16 +131,65 @@ async def fetch_newest_events(client: httpx.AsyncClient, tag_id: str | None) -> 
     return data.get("events", []) if isinstance(data, dict) else data or []
 
 
-def find_new_events(events_raw: list[dict], seen: set[str]) -> list[dict]:
-    """Active, unseen events that still have usable markets."""
-    new_events = []
+def _open_price(value) -> float | None:
+    """A book price strictly between 0 and 1, else None."""
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if 0.0 < price < 1.0 else None
+
+
+def is_tradeable_listing(m: dict) -> bool:
+    """Has outcomePrices and at least one buyable side (groups.py's filter)."""
+    prices = m.get("outcomePrices")
+    if isinstance(prices, str):
+        prices = parse_json_field(prices)
+    if not isinstance(prices, list) or len(prices) < 2:
+        return False
+    try:
+        float(prices[0]), float(prices[1])
+    except (TypeError, ValueError):
+        return False
+    return _open_price(m.get("bestAsk")) is not None or _open_price(m.get("bestBid")) is not None
+
+
+def grouped_market_ids(event: dict) -> set[str] | None:
+    """Market IDs of the group build_group_from_event would make, or None."""
+    markets = [
+        m
+        for m in event.get("markets", [])
+        if not PLACEHOLDER_PATTERN.match(str(m.get("groupItemTitle") or ""))
+        and is_tradeable_listing(m)
+    ]
+    if len(markets) < MIN_MARKETS_PER_GROUP:
+        return None
+    return {str(m.get("id", "")) for m in markets}
+
+
+def find_candidate_events(
+    events_raw: list[dict], seen: dict[str, set[str] | None]
+) -> list[tuple[str, set[str], dict]]:
+    """Active events that are new or whose grouped market IDs changed:
+    (event_id, market IDs, processed event). A seen event that can no longer
+    form a group comes back with no market IDs (production retires its
+    portfolios); unseen and already retired (seen with no markets) ones are
+    skipped. Seen-None (production: last processing failed) is always a
+    candidate."""
+    candidates = []
     for event in filter(is_active, events_raw):
         event_id = str(event.get("id", ""))
-        if event_id and event_id not in seen:
-            processed = process_event_markets(event)
-            if processed["markets"]:
-                new_events.append(processed)
-    return new_events
+        if not event_id:
+            continue
+        processed = process_event_markets(event)
+        signature = grouped_market_ids(processed)
+        if signature is None:
+            if seen.get(event_id, set()) != set():
+                candidates.append((event_id, set(), processed))
+            continue
+        if seen.get(event_id) != signature:
+            candidates.append((event_id, signature, processed))
+    return candidates
 
 
 # =============================================================================
@@ -144,7 +207,7 @@ async def poll(tag: str | None, interval: int, duration: int | None) -> list[dic
     if duration:
         loop.call_later(duration, stop.set)
 
-    seen: set[str] = set()
+    seen: dict[str, set[str] | None] = {}
     discovered: list[dict] = []
     polls = 0
     log.info(
@@ -164,21 +227,31 @@ async def poll(tag: str | None, interval: int, duration: int | None) -> list[dic
 
         while not stop.is_set():
             try:
-                new_events = find_new_events(await fetch_newest_events(client, tag_id), seen)
+                candidates = find_candidate_events(
+                    await fetch_newest_events(client, tag_id), seen
+                )
                 polls += 1
-                seen.update(str(e["id"]) for e in new_events)
                 if polls == 1:
-                    log.info(f"Baseline: {len(new_events)} events marked as seen")
-                elif new_events:
-                    discovered.extend(new_events)
-                    log.info(f"Detected {len(new_events)} new event(s)")
-                    for e in new_events[:5]:
-                        log.info(
-                            f"  - [{e['id']}] {e.get('title', '')[:60]} "
-                            f"({len(e['markets'])} markets, start {e.get('startDate')})"
+                    seen.update({eid: sig for eid, sig, _ in candidates})
+                    log.info(f"Baseline: {len(candidates)} events marked as seen")
+                elif candidates:
+                    log.info(f"Detected {len(candidates)} new or changed event(s)")
+                    for event_id, signature, event in candidates[:5]:
+                        before = seen.get(event_id)
+                        what = (
+                            "new"
+                            if before is None
+                            else f"+{len(signature - before)}/-{len(before - signature)} markets"
                         )
+                        log.info(
+                            f"  - [{event_id}] {event.get('title', '')[:60]} "
+                            f"({what}, {len(signature)} markets, start {event.get('startDate')})"
+                        )
+                    for event_id, signature, event in candidates:
+                        seen[event_id] = signature
+                        discovered.append(event)
                 else:
-                    log.info(f"Poll {polls}: no new events (seen {len(seen)})")
+                    log.info(f"Poll {polls}: no new or changed events (seen {len(seen)})")
             except httpx.HTTPError as e:
                 log.error(f"Polling error: {e}")
 

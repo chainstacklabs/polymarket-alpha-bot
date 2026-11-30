@@ -1,16 +1,23 @@
 """
 Production pipeline runner for covering portfolios.
 
-9-step pipeline that finds hedging opportunities:
+8-step pipeline that finds hedging opportunities:
 1. Fetch events from Polymarket
-2. Build market groups from events
-3. Identify new groups (incremental)
-4. Extract implications via LLM (CACHED)
-5. Expand to market-level pairs (two-way)
-6. Validate pairs via LLM (CACHED)
-7. Build portfolios with metrics
+2. Build market groups from events (active markets only)
+3. Detect groups that are new (no cached implications) or whose market set
+   changed; mark the fetched groups active, the rest inactive
+4. Extract implications via LLM (CACHED; only groups without one)
+5. Expand every implication over the active groups to market-level pairs
+6. Validate pairs via LLM (CACHED per prompt version; only uncached pairs,
+   stale verdicts and earlier failures reach the LLM)
+7. Build portfolios from all currently valid pairs at this fetch's asks
+   (closed markets and stale verdicts drop out)
 8. Export data to _live/
-9. (Background) Update prices
+
+Live prices are streamed separately (server/price_aggregation.py).
+
+Incremental and full runs share these steps; a full run resets the state
+first, so every LLM result is recomputed.
 
 Usage:
     from core.runner import run
@@ -28,14 +35,11 @@ from loguru import logger
 from core.models import close_all_llm_clients
 from core.state import export_live_data, load_state
 from core.step_tracker import StepTracker
-from core.steps.expand import expand_all_to_pairs, expand_to_pairs
+from core.steps.expand import expand_all_to_pairs
 from core.steps.fetch import fetch_events
 from core.steps.groups import build_groups, extract_markets_from_groups
 from core.steps.implications import extract_implications_batch
-from core.steps.portfolios import (
-    build_and_save_portfolios,
-    merge_and_save_portfolios,
-)
+from core.steps.portfolios import build_and_save_portfolios
 from core.steps.validate import validate_pairs
 
 # =============================================================================
@@ -129,61 +133,28 @@ async def run_async(
             )
 
         # =====================================================================
-        # STEP 3: Identify new groups
+        # STEP 3: Identify new and changed groups
         # =====================================================================
         with tracker.step(3, "Detect New"):
             all_group_ids = [g["group_id"] for g in groups]
-            new_group_ids = state.get_new_group_ids(all_group_ids)
+            # "New" = no cached implications, so a group whose extraction
+            # failed or was interrupted is retried (finding: groups were
+            # marked done before step 4 ran).
+            new_group_ids = state.get_group_ids_without_implications(all_group_ids)
             new_groups = [g for g in groups if g["group_id"] in new_group_ids]
+            changed_group_ids = _changed_market_sets(state, groups) - new_group_ids
 
-            tracker.update_details(f"{len(new_groups)} new of {len(groups)} total")
+            tracker.update_details(
+                f"{len(new_groups)} new, {len(changed_group_ids)} with new "
+                f"markets, of {len(groups)} total"
+            )
 
-            # Save all groups to state
+            # Save the fetched groups (current markets and prices) and mark
+            # every other group inactive: its event closed or resolved.
             state.add_groups(groups)
+            state.set_active_groups(all_group_ids)
             markets = extract_markets_from_groups(groups)
             state.add_markets(markets)
-
-        # Handle no new groups case
-        if not new_groups and not full:
-            # Get existing portfolios and recalculate with new prices
-            existing_portfolios = state.get_portfolios()
-
-            if existing_portfolios:
-                # Update prices in existing portfolios
-                from core.steps.portfolios import update_portfolio_prices
-
-                # Build price updates from groups
-                price_updates = {}
-                for group in groups:
-                    for market in group.get("markets", []):
-                        price_updates[market["id"]] = {
-                            "price_yes": market.get("price_yes", 0.5),
-                            "price_no": market.get("price_no", 0.5),
-                        }
-
-                portfolios, price_summary = update_portfolio_prices(
-                    state, price_updates
-                )
-                export_live_data(state, groups, portfolios)
-
-                state.complete_run(run_id, len(all_events), 0, "completed")
-
-                elapsed = (datetime.now(timezone.utc) - start_time).total_seconds()
-                result = {
-                    "mode": "price_update",
-                    "total_events": len(all_events),
-                    "total_groups": len(groups),
-                    "new_groups": 0,
-                    "portfolios": len(portfolios),
-                    "prices_updated": price_summary.get("prices_updated", 0),
-                    "elapsed_seconds": elapsed,
-                }
-                tracker.print_price_update(result)
-                return result
-
-            state.complete_run(run_id, 0, 0, "skipped")
-            tracker.print_skip("No new groups and no existing portfolios")
-            return {"mode": "skipped", "reason": "no_portfolios"}
 
         # =====================================================================
         # STEP 4: Extract implications (LLM, CACHED)
@@ -207,27 +178,14 @@ async def run_async(
             )
 
         # =====================================================================
-        # STEP 5: Expand to market-level pairs (two-way)
+        # STEP 5: Expand to market-level pairs
         # =====================================================================
         with tracker.step(5, "Expand Pairs"):
-            if full:
-                # Full expansion without cache check
-                candidate_pairs, expand_summary = expand_all_to_pairs(
-                    implications, groups
-                )
-            else:
-                # Incremental two-way expansion
-                candidate_pairs, expand_summary = expand_to_pairs(
-                    implications=implications,
-                    groups=groups,
-                    state=state,
-                    new_group_ids=new_group_ids,
-                )
-
-            new_pairs = expand_summary.get("new_pairs", expand_summary["total_pairs"])
-            tracker.update_details(
-                f"{expand_summary['total_pairs']} pairs ({new_pairs} new)"
-            )
+            # Every implication over the active groups: new markets in old
+            # groups, stale verdicts and failed validations are all reached;
+            # validation's cache keeps the LLM calls to what's uncached.
+            candidate_pairs, expand_summary = expand_all_to_pairs(implications, groups)
+            tracker.update_details(f"{expand_summary['total_pairs']} pairs")
 
         # =====================================================================
         # STEP 6: Validate pairs (LLM, CACHED)
@@ -253,29 +211,12 @@ async def run_async(
         # STEP 7: Build portfolios
         # =====================================================================
         with tracker.step(7, "Build Portfolios"):
-            if validated_pairs and full:
-                # Full run: state was reset, so these are all the pairs
-                portfolios, portfolio_summary = build_and_save_portfolios(
-                    validated_pairs=validated_pairs,
-                    state=state,
-                )
-            elif validated_pairs:
-                # Incremental: validated_pairs holds only NEW pairs — add them
-                # to the existing portfolios instead of replacing them
-                portfolios, portfolio_summary = merge_and_save_portfolios(
-                    new_validated_pairs=validated_pairs,
-                    state=state,
-                )
-            elif not full:
-                # Incremental run with no new valid pairs — keep existing
-                portfolios = state.get_portfolios()
-                portfolio_summary = {
-                    "total_portfolios": len(portfolios),
-                    "by_tier": {},
-                }
-            else:
-                portfolios = []
-                portfolio_summary = {"total_portfolios": 0, "by_tier": {}}
+            # All currently valid pairs, priced at this fetch: portfolios on
+            # closed markets or with a stale verdict are not carried over.
+            portfolios, portfolio_summary = build_and_save_portfolios(
+                validated_pairs=validated_pairs,
+                state=state,
+            )
 
             tier_counts = portfolio_summary.get("by_tier", {})
             tier_str = ", ".join(
@@ -307,6 +248,7 @@ async def run_async(
             "total_events": len(all_events),
             "total_groups": len(groups),
             "new_groups": len(new_groups),
+            "changed_groups": len(changed_group_ids),
             "implications": len(implications),
             "candidate_pairs": len(candidate_pairs),
             "validated_pairs": len(validated_pairs),
@@ -327,6 +269,20 @@ async def run_async(
         # Cleanup LLM clients
         await close_all_llm_clients()
         state.close()
+
+
+def _changed_market_sets(state, groups: list[dict]) -> set[str]:
+    """Groups already stored whose market IDs differ from this fetch."""
+    changed = set()
+    for group in groups:
+        stored = state.get_group(group["group_id"])
+        if stored is None:
+            continue
+        before = {m["id"] for m in stored.get("markets", [])}
+        now = {m["id"] for m in group.get("markets", [])}
+        if before != now:
+            changed.add(group["group_id"])
+    return changed
 
 
 def run(

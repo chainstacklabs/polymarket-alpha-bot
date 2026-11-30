@@ -95,3 +95,106 @@ def test_replace_clears_the_relayer_key(tmp_path):
     wm._relayer_key = "rk"  # as after unlock with relayer creds
     wm.replace()
     assert wm._relayer_key is None
+
+
+# ── a deploy still in flight must not write into a replacement wallet ─────
+
+
+def test_deploy_does_not_persist_into_a_replacement_wallet(tmp_path):
+    """Lock + replace + generate can run while a deploy waits on the relayer
+    (it runs in a worker thread). The deploy's client still acts for wallet
+    A; writing A's deposit address into wallet B's file would show B a
+    funding address its key doesn't control."""
+    from unittest.mock import MagicMock, patch
+
+    wm = _manager(tmp_path)
+    old = wm.generate("pw-old-123")
+    wm.unlock("pw-old-123")
+    wm._relayer_key = "rk"
+    client = MagicMock()
+    client.signer = old
+    client.wallet = "0xDepositOfA"
+
+    def create_client(_wallet):
+        # What the other routes do during the relayer wait.
+        wm.lock()
+        wm.replace()
+        wm.generate("pw-new-123")
+        return client
+
+    with patch("core.trading.secure_client.get_secure_client", create_client):
+        with pytest.raises(ValueError, match="changed"):
+            wm.deploy_deposit_wallet()
+
+    assert "deposit_wallet_address" not in wm.storage.load()
+    client.close.assert_called_once()
+
+
+def test_deploy_persists_for_its_own_wallet(tmp_path):
+    from unittest.mock import MagicMock, patch
+
+    wm = _manager(tmp_path)
+    address = wm.generate("pw-123456")
+    wm.unlock("pw-123456")
+    client = MagicMock()
+    client.signer = address.lower()  # checksum case doesn't matter
+    client.wallet = "0xDeposit"
+    client.get_trading_approvals_state.return_value.missing.erc20 = ()
+    client.get_trading_approvals_state.return_value.missing.erc1155 = ()
+    with (
+        patch("core.trading.secure_client.get_secure_client", return_value=client),
+        patch("core.wallet.manager.neg_risk_adapter_approved", return_value=True),
+    ):
+        assert wm.deploy_deposit_wallet() == "0xDeposit"
+    assert wm.storage.load()["deposit_wallet_address"] == "0xDeposit"
+
+
+def test_replace_waits_for_a_deposit_address_write_in_progress(tmp_path):
+    """The deploy worker checks the owner and then writes the file. If
+    replace + generate ran between the two, A's stale record overwrote B's
+    file, and B's encrypted key with it."""
+    import threading
+
+    wm = _manager(tmp_path)
+    old = wm.generate("pw-old-123")
+    storage = wm.storage
+    in_write, release, archived = threading.Event(), threading.Event(), threading.Event()
+    real_write, real_archive = storage._write, storage.archive
+
+    def archive_and_signal():
+        backup = real_archive()
+        archived.set()
+        return backup
+
+    def paused_write(data):
+        if threading.current_thread().name == "deploy":
+            in_write.set()  # owner check passed, write not done yet
+            release.wait(2)
+        return real_write(data)
+
+    storage._write = paused_write
+    storage.archive = archive_and_signal
+    deploy = threading.Thread(
+        target=storage.set_deposit_wallet, args=("0xDepositOfA", old), name="deploy"
+    )
+    deploy.start()
+    assert in_write.wait(2)
+
+    replacer = threading.Thread(
+        target=lambda: (wm.replace(), wm.generate("pw-new-123")), name="replace"
+    )
+    replacer.start()
+    replacer.join(0.3)
+    try:
+        assert not archived.is_set()  # it waits for the write in progress
+    finally:
+        release.set()
+    deploy.join(2)
+    replacer.join(5)
+    assert archived.is_set()
+    assert not deploy.is_alive() and not replacer.is_alive()
+
+    new = storage.load()
+    assert new["address"] != old  # B's file survived
+    assert "deposit_wallet_address" not in new
+    wm.unlock("pw-new-123")  # B's key is intact

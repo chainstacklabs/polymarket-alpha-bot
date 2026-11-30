@@ -2,36 +2,41 @@
 06: Calculate Portfolio Metrics and Classify Hedges.
 
 WHAT IT DOES
-    Turns validated pairs into portfolios with trading numbers: total cost,
-    coverage (chance of getting $1 back), expected profit, taker fees and
-    a quality tier. Mirrors backend/core/steps/portfolios.py (build_portfolios)
-    and core/fees.py (logic copied, not imported).
+    Turns validated pairs into portfolios with trading numbers: total cost at
+    the ask, taker fees, expected profit, net return and a quality tier.
+    Mirrors backend/core/steps/portfolios.py (build_portfolios),
+    core/portfolio_metrics.py and core/fees.py (logic copied, not imported).
 
 WHY WE NEED THIS
     Step 05 found pairs that work logically. This step answers "is it worth
     buying at current prices?"
 
 HOW A HEDGE WORKS
-    Buy two positions at once:
-        TARGET "Region NOT captured" @ $0.80
-        COVER  "City captured"       @ $0.15   (pays when the target loses)
-        Total cost: $0.95. One of them pays $1 unless the cover fails.
+    Buy one share of each position at its best ask:
+        TARGET "Region NOT captured" @ $0.80 ask
+        COVER  "City captured"       @ $0.15 ask   (pays when the target loses)
+        total_cost = $0.95. One of them pays $1 unless the cover fails.
 
-    Coverage = P(target wins) + P(target loses) x P(cover fires | target loses)
-             = 0.80 + 0.20 x 0.98 = 99.6%
-    Expected profit = coverage - cost = 0.996 - 0.95 = +$0.046
-    Profit (if covered) = $1 - cost - taker fees on both legs
-
-    Fees: fee = notional x rate x price x (1 - price) per fee-bearing leg,
-    using the feesEnabled/feeSchedule fields that step 04 copies onto pairs.
+    coverage        = p_target + (1 - p_target) x cover_probability
+                    = 0.80 + 0.20 x 0.98 = 0.996  (p_target = target ask;
+                      ~0.98-1.0 for every pair; not a tier or sort key itself,
+                      but it moves expected_profit and net_return)
+    expected_fees   = taker fee on 1 share per leg at its ask:
+                      rate x price^e x (1 - price)^e per fee-bearing leg
+                      (e = feeSchedule.exponent, 1 on every market seen), from
+                      the feesEnabled/feeSchedule fields step 04 carries
+    expected_profit = coverage - total_cost - expected_fees = +$0.046 (no fees)
+    profit          = 1 - total_cost - expected_fees (if the hedge holds)
+    net_return      = expected_profit / total_cost = 4.8%
 
 HOW IT WORKS
-    1. cost = target price + cover price (YES or NO side); skip if not in
-       (0, MAX_COST]
-    2. coverage, loss probability, expected profit; drop coverage < 85%
-    3. tier: 1 >= 95% (near-arbitrage), 2 >= 90%, 3 >= 85%
-    4. fees, profit, profit_pct; sort by tier, then coverage
-    5. Sanity check: passes_hedge_checks (no number where both legs lose).
+    1. Prices are the asks from step 04 (target_price, cover_price_yes/no);
+       a pair with a missing ask (empty book side) gets no portfolio
+    2. Metrics above; skip if total_cost > MAX_COST
+    3. tier from net return after fees + the thinner leg's Gamma liquidity:
+       1 = net return >= 3% and liquidity >= $1,000, 2 = >= 1% and >= $250,
+       3 = everything else; sort by tier, then net return
+    4. Sanity check: passes_hedge_checks (no number where both legs lose).
        Production applies it to portfolios kept from earlier runs; here it
        only counts failures, which should be 0 after step 05's pre-filter.
 
@@ -66,15 +71,17 @@ INPUT_DIR = DATA_DIR / "05_validate_pairs"
 OUTPUT_DIR = DATA_DIR / "06_find_portfolios"
 
 MAX_COST = 10.00  # drop outliers
-MIN_COVERAGE = 0.85  # drop tier 4
 
-# (coverage_threshold, tier, label, description)
+# Confidence attached to every "necessary" implication (step 03).
+DEFAULT_COVER_PROBABILITY = 0.98
+
+# (min net_return, min min_liquidity in $, tier, label), best first. A pair
+# meeting neither row is tier 3.
 TIER_THRESHOLDS = [
-    (0.95, 1, "HIGH_COVERAGE", "near-arbitrage"),
-    (0.90, 2, "GOOD_COVERAGE", "strong hedge"),
-    (0.85, 3, "MODERATE_COVERAGE", "decent hedge"),
-    (0.00, 4, "LOW_COVERAGE", "speculative"),
+    (0.03, 1000.0, 1, "HIGH_RETURN"),
+    (0.01, 250.0, 2, "GOOD_RETURN"),
 ]
+LOWEST_TIER = (3, "LOW_RETURN")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -84,27 +91,24 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 # =============================================================================
-# FEES (copy of core/fees.py)
+# FEES (copy of core/fees.py taker_fee)
 # =============================================================================
 
 
-def compute_fee(notional: float, price: float, market: dict[str, Any]) -> float:
-    """Taker fee on `notional` USDC at `price`; 0 if the market has no fees."""
+def taker_fee(shares: float, price: float, market: dict[str, Any]) -> float:
+    """Taker fee in pUSD on a fill of `shares` at `price` (size in shares)."""
     if not market.get("feesEnabled"):
         return 0.0
-    schedule = market.get("feeSchedule")
-    if not schedule:
-        log.warning(f"Market {market.get('id', '?')}: feesEnabled but no feeSchedule; fee=0")
-        return 0.0
+    schedule = market.get("feeSchedule") or {}
     rate = float(schedule.get("rate", 0.0))
     exponent = int(schedule.get("exponent", 1))
-    if price <= 0.0 or price >= 1.0:
+    if shares <= 0 or price <= 0.0 or price >= 1.0:
         return 0.0
-    return notional * rate * (price**exponent) * ((1.0 - price) ** exponent)
+    return shares * rate * (price**exponent) * ((1.0 - price) ** exponent)
 
 
 def _pair_to_market_stub(pair: dict, side: str) -> dict:
-    """Minimal market dict for compute_fee from the pair's fee fields."""
+    """Minimal market dict for taker_fee from the pair's fee fields."""
     return {
         "id": pair.get(f"{side}_market_id", ""),
         "feesEnabled": pair.get(f"{side}_feesEnabled", False),
@@ -113,30 +117,93 @@ def _pair_to_market_stub(pair: dict, side: str) -> dict:
 
 
 # =============================================================================
-# METRICS
+# METRICS (copy of core/portfolio_metrics.py)
 # =============================================================================
 
 
-def calculate_coverage_metrics(
-    target_price: float, cover_probability: float, total_cost: float
-) -> dict:
-    """Target price = P(target pays); cover_probability = P(cover | target loses)."""
-    p_not_target = 1 - target_price
-    coverage = target_price + p_not_target * cover_probability
-    loss_probability = p_not_target * (1 - cover_probability)
-    expected_profit = coverage - total_cost  # each payout is $1
-    return {
-        "coverage": round(coverage, 4),
-        "loss_probability": round(loss_probability, 4),
-        "expected_profit": round(expected_profit, 4),
+def tier_threshold_descriptions() -> dict[str, str]:
+    """Human-readable tier rules."""
+    rules = {
+        f"tier_{tier}": f"net return >= {r:.0%} and liquidity >= ${liq:,.0f}"
+        for r, liq, tier, _ in TIER_THRESHOLDS
     }
+    rules[f"tier_{LOWEST_TIER[0]}"] = "everything else"
+    return rules
 
 
-def classify_tier(coverage: float) -> tuple[int, str]:
-    for threshold, tier, label, _ in TIER_THRESHOLDS:
-        if coverage >= threshold:
+def classify_tier(net_return: float, liquidity: float | None) -> tuple[int, str]:
+    """Tier from net return after fees and the thinner leg's liquidity."""
+    liq = liquidity or 0.0
+    for min_return, min_liquidity, tier, label in TIER_THRESHOLDS:
+        if net_return >= min_return and liq >= min_liquidity:
             return tier, label
-    return 4, "LOW_COVERAGE"
+    return LOWEST_TIER
+
+
+def portfolio_sort_key(portfolio: dict) -> tuple:
+    """Best first: lower tier, then higher net return."""
+    return (portfolio.get("tier", LOWEST_TIER[0]), -portfolio.get("net_return", 0.0))
+
+
+def valid_price(price: object) -> float | None:
+    """A buy price strictly between 0 and 1, else None (no executable ask)."""
+    try:
+        value = float(price)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return value if 0.0 < value < 1.0 else None
+
+
+def min_liquidity(target: float | None, cover: float | None) -> float | None:
+    """The thinner leg's liquidity, or None if either leg is unknown (the
+    pair then gets the lowest tier: no evidence the unknown leg can fill)."""
+    if target is None or cover is None:
+        return None
+    return min(target, cover)
+
+
+def compute_metrics(
+    target_price: float | None,
+    cover_price: float | None,
+    cover_probability: float | None,
+    target_fee_market: dict | None,
+    cover_fee_market: dict | None,
+    liquidity: float | None,
+) -> dict | None:
+    """All derived portfolio fields, or None if a leg has no valid ask or
+    the fee isn't a finite number."""
+    target = valid_price(target_price)
+    cover = valid_price(cover_price)
+    if target is None or cover is None:
+        return None
+    prob = DEFAULT_COVER_PROBABILITY if cover_probability is None else cover_probability
+
+    total_cost = target + cover
+    expected_fees = taker_fee(1, target, target_fee_market or {}) + taker_fee(
+        1, cover, cover_fee_market or {}
+    )
+    if not math.isfinite(expected_fees):
+        return None  # e.g. a "NaN" fee rate: NaN would reach the JSON output
+    coverage = target + (1 - target) * prob
+    expected_profit = coverage - total_cost - expected_fees
+    profit = 1.0 - total_cost - expected_fees
+    net_return = expected_profit / total_cost
+    tier, tier_label = classify_tier(net_return, liquidity)
+
+    return {
+        "target_price": round(target, 4),
+        "cover_price": round(cover, 4),
+        "total_cost": round(total_cost, 4),
+        "expected_fees": round(expected_fees, 4),
+        "coverage": round(coverage, 4),
+        "loss_probability": round((1 - target) * (1 - prob), 4),
+        "expected_profit": round(expected_profit, 4),
+        "profit": round(profit, 4),
+        "profit_pct": round(profit / total_cost * 100, 2),
+        "net_return": round(net_return, 4),
+        "tier": tier,
+        "tier_label": tier_label,
+    }
 
 
 # =============================================================================
@@ -148,34 +215,37 @@ def build_portfolios(
     validated_pairs: list[dict], max_cost: float = MAX_COST
 ) -> tuple[list[dict], dict]:
     portfolios = []
+    no_ask = 0
 
     for pair in validated_pairs:
-        target_price = pair.get("target_price", 0)
-        cover_probability = pair.get("cover_probability", 0)
+        # Buy prices (asks) for the positions taken
+        target_price = pair.get("target_price")
         if pair["cover_position"] == "YES":
-            cover_price = pair.get("cover_price_yes", 0)
+            cover_price = pair.get("cover_price_yes")
         else:
-            cover_price = pair.get("cover_price_no", 0)
-        total_cost = target_price + cover_price
+            cover_price = pair.get("cover_price_no")
 
-        if not (0 < total_cost <= max_cost):
-            continue
-
-        metrics = calculate_coverage_metrics(target_price, cover_probability, total_cost)
-        if metrics["coverage"] < MIN_COVERAGE:
-            continue
-        tier, tier_label = classify_tier(metrics["coverage"])
-
-        # Entry fees on both legs (the winner pays $1, the loser $0)
         target_stub = _pair_to_market_stub(pair, "target")
         cover_stub = _pair_to_market_stub(pair, "cover")
-        expected_fees = compute_fee(target_price, target_price, target_stub) + compute_fee(
-            cover_price, cover_price, cover_stub
-        )
-        profit = 1.0 - total_cost - expected_fees
-        profit_pct = (profit / total_cost * 100) if total_cost > 0 else 0.0
-        validation = pair.get("_validation", {})
+        target_liquidity = pair.get("target_liquidity")
+        cover_liquidity = pair.get("cover_liquidity")
+        liquidity = min_liquidity(target_liquidity, cover_liquidity)
 
+        metrics = compute_metrics(
+            target_price,
+            cover_price,
+            pair.get("cover_probability"),
+            target_stub,
+            cover_stub,
+            liquidity,
+        )
+        if metrics is None:
+            no_ask += 1  # a leg can't be bought right now (or fee not finite)
+            continue
+        if metrics["total_cost"] > max_cost:
+            continue
+
+        validation = pair.get("_validation", {})
         portfolios.append(
             {
                 "pair_id": pair["pair_id"],
@@ -186,9 +256,10 @@ def build_portfolios(
                 "target_market_slug": pair.get("target_market_slug", ""),
                 "target_question": pair.get("target_question", ""),
                 "target_position": pair["target_position"],
-                "target_price": target_price,
+                "target_price": metrics["target_price"],
                 "target_bracket": pair.get("target_bracket"),
                 "target_resolution": pair.get("target_resolution"),
+                "target_liquidity": target_liquidity,
                 "cover_group_id": pair["cover_group_id"],
                 "cover_group_title": pair.get("cover_group_title", ""),
                 "cover_group_slug": pair.get("cover_group_slug", ""),
@@ -196,28 +267,28 @@ def build_portfolios(
                 "cover_market_slug": pair.get("cover_market_slug", ""),
                 "cover_question": pair.get("cover_question", ""),
                 "cover_position": pair["cover_position"],
-                "cover_price": cover_price,
+                "cover_price": metrics["cover_price"],
                 "cover_bracket": pair.get("cover_bracket"),
                 "cover_resolution": pair.get("cover_resolution"),
-                "cover_probability": cover_probability,
+                "cover_liquidity": cover_liquidity,
+                "cover_probability": pair.get("cover_probability"),
                 "relationship": pair.get("relationship", ""),
                 "relationship_type": pair.get("relationship_type", ""),
-                "total_cost": round(total_cost, 4),
-                "expected_fees": round(expected_fees, 4),
-                "profit": round(profit, 4),
-                "profit_pct": round(profit_pct, 2),
                 **metrics,
-                "tier": tier,
-                "tier_label": tier_label,
+                "min_liquidity": liquidity,
                 "viability_score": validation.get("viability_score", 0),
-                "validation_analysis": validation.get("brief_analysis", ""),
+                "validation_analysis": validation.get("brief_analysis")
+                or validation.get("validation_reason")
+                or "",
                 # Production keeps these to recompute fees when prices move
                 "_target_fee_market": target_stub,
                 "_cover_fee_market": cover_stub,
             }
         )
 
-    portfolios.sort(key=lambda p: (p["tier"], -p["coverage"]))
+    portfolios.sort(key=portfolio_sort_key)
+    if no_ask:
+        log.info(f"{no_ask} pair(s) skipped: a leg has no ask")
     return portfolios, compute_summary(portfolios)
 
 
@@ -227,7 +298,7 @@ def compute_summary(portfolios: list[dict]) -> dict:
             "total_portfolios": 0,
             "by_tier": {},
             "by_position": {},
-            "avg_coverage": 0,
+            "avg_net_return": 0,
             "avg_expected_profit": 0,
             "avg_cost": 0,
             "profitable_count": 0,
@@ -236,9 +307,9 @@ def compute_summary(portfolios: list[dict]) -> dict:
     by_tier: dict[int, dict] = {}
     by_position: dict[str, int] = {}
     for p in portfolios:
-        tier = by_tier.setdefault(p["tier"], {"count": 0, "coverages": [], "profits": []})
+        tier = by_tier.setdefault(p["tier"], {"count": 0, "returns": [], "profits": []})
         tier["count"] += 1
-        tier["coverages"].append(p["coverage"])
+        tier["returns"].append(p.get("net_return", 0.0))
         tier["profits"].append(p["expected_profit"])
         pos_type = f"target_{p['target_position']}"
         by_position[pos_type] = by_position.get(pos_type, 0) + 1
@@ -246,21 +317,22 @@ def compute_summary(portfolios: list[dict]) -> dict:
     tier_summary = {
         f"tier_{t}": {
             "count": d["count"],
-            "avg_coverage": round(sum(d["coverages"]) / len(d["coverages"]), 4),
+            "avg_net_return": round(sum(d["returns"]) / len(d["returns"]), 4),
             "avg_profit": round(sum(d["profits"]) / len(d["profits"]), 4),
         }
-        for t, d in by_tier.items()
+        for t, d in sorted(by_tier.items())
     }
     n = len(portfolios)
     return {
         "total_portfolios": n,
         "by_tier": tier_summary,
         "by_position": by_position,
-        "avg_coverage": round(sum(p["coverage"] for p in portfolios) / n, 4),
+        "avg_net_return": round(sum(p.get("net_return", 0.0) for p in portfolios) / n, 4),
         "avg_expected_profit": round(sum(p["expected_profit"] for p in portfolios) / n, 4),
         "avg_cost": round(sum(p["total_cost"] for p in portfolios) / n, 4),
         "profitable_count": sum(1 for p in portfolios if p["expected_profit"] > 0.001),
-        "best_coverage": portfolios[0]["coverage"],
+        # Rows sort by tier first, so the best return can be anywhere
+        "best_net_return": max(p.get("net_return", 0.0) for p in portfolios),
     }
 
 
@@ -497,8 +569,7 @@ def main(run: str | None) -> None:
             "failing_hedge_checks": failing,
             "configuration": {
                 "max_cost": MAX_COST,
-                "min_coverage": MIN_COVERAGE,
-                "tier_thresholds": {f"tier_{t}": c for c, t, _, _ in TIER_THRESHOLDS},
+                "tier_thresholds": tier_threshold_descriptions(),
             },
         },
         output_dir / "summary.json",
@@ -506,11 +577,11 @@ def main(run: str | None) -> None:
 
     log.info(f"Built {len(portfolios)} portfolios from {len(pairs)} pairs")
     for name, data in summary["by_tier"].items():
-        log.info(f"  {name}: {data['count']} (avg coverage {data['avg_coverage']:.1%})")
+        log.info(f"  {name}: {data['count']} (avg net return {data['avg_net_return']:.1%})")
     for i, p in enumerate(portfolios[:3], 1):
         log.info(
-            f"  #{i} [{p['tier_label']}] coverage {p['coverage']:.1%}, "
-            f"cost ${p['total_cost']:.2f}, profit ${p['profit']:.4f}\n"
+            f"  #{i} [{p['tier_label']}] net return {p['net_return']:.1%}, "
+            f"cost ${p['total_cost']:.2f}, expected profit ${p['expected_profit']:.4f}\n"
             f"      target {p['target_position']}: {p['target_question'][:60]}\n"
             f"      cover  {p['cover_position']}: {p['cover_question'][:60]}"
         )

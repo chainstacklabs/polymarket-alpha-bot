@@ -32,7 +32,7 @@
 1. **Groups** — fetches Polymarket events and groups their markets
 2. **Implications** *(LLM)* — finds groups where one outcome logically implies another
 3. **Validation** — rules reject pairs where some outcome makes both legs lose and skip pairs costing $1 or more; an LLM checks the rest market by market
-4. **Portfolios** — cost, coverage, and expected profit for each valid pair at live prices
+4. **Portfolios** — each valid pair priced at the ask with taker fees: cost, expected profit, and net return, ranked into tiers by net return and liquidity, updated with live prices
 5. **Positions** — the pairs you bought, with P&L from what the exchange actually paid
 
 ## Getting started
@@ -72,9 +72,11 @@ Dashboard: http://localhost:3000 · API docs: http://localhost:8000/docs
 Run the pipeline from the dashboard, or:
 
 ```bash
-make pipeline         # new markets only, reuses cached LLM results
+make pipeline         # reuses cached LLM replies; asks only for missing or outdated ones
 make pipeline-full    # everything from scratch (more LLM calls)
 ```
+
+Missing means new events, markets or pairs, plus earlier calls that failed (failures are never cached); outdated means verdicts from an older validation prompt.
 
 ### 5. Set up trading
 

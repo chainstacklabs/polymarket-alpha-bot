@@ -16,6 +16,8 @@ Polymarket auto-redeems resolved positions in deposit wallets (SDK `auto_redeem_
 - **Run backend Python from `backend/`** — `cd backend && uv run ...`
 - **`load_dotenv()` before imports** in `server/main.py` (E402 ignored by ruff for this file)
 - **Bump `VALIDATION_PROMPT_VERSION`** in `core/steps/validate.py` when the validation prompt changes, so cached verdicts are re-checked
+- **Only parsed LLM replies are cached** (implications and validation verdicts, valid or invalid); a failed call caches nothing, so the next run retries it
+- **Portfolio math lives in `core/portfolio_metrics.py`**, shared by the pipeline and the live price path: legs priced at the ask, taker fees per share, tiers by net return after fees plus a liquidity floor
 
 ## Hooks
 

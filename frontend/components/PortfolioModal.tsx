@@ -1,11 +1,18 @@
 'use client'
 
-import { useState, useEffect, useCallback, memo } from 'react'
-import { getCoverageBg } from '@/config/tier-config'
+import { useState, useEffect, useCallback, useRef, memo } from 'react'
+import Link from 'next/link'
+import { getReturnBg, netReturn } from '@/config/tier-config'
 import { useWallet } from '@/hooks/useWallet'
 import { getApiBaseUrl } from '@/config/api-config'
 import type { Portfolio } from '@/types/portfolio'
 import { getOrderSettings, OrderSettings } from '@/components/OrderSettings'
+import {
+  errorDetail,
+  isPendingLeg,
+  readJson,
+  SELL_PENDING_MESSAGE,
+} from '@/utils/api'
 
 type BuyStep =
   | 'idle'
@@ -14,20 +21,44 @@ type BuyStep =
   | 'executing'
   | 'success'
   | 'error'
+  // No usable answer (timeout, 5xx, broken body): the backend may still be
+  // finishing the trade, so retrying right away could buy twice
+  | 'unknown'
+
+interface TradeLeg {
+  split_tx?: string | null
+  clob_order_id?: string | null
+  clob_filled?: boolean
+  error?: string | null
+  // Optional: a sell accepted by the exchange but not matched yet
+  pending?: boolean
+  order_status?: string
+}
 
 interface TradeResult {
   success: boolean
-  target: { split_tx?: string; clob_order_id?: string; error?: string }
-  cover: { split_tx?: string; clob_order_id?: string; error?: string }
-  total_spent: number
-  final_balances: { pol: number; pusd: number }
+  target: TradeLeg
+  cover: TradeLeg
+  total_spent?: number
+  final_balances?: { pol: number; pusd: number }
   warnings?: string[]
+  pending?: boolean
+  order_status?: string
 }
+
+type OutcomeCheck = 'found' | 'none' | 'failed'
 
 interface PortfolioModalProps {
   portfolio: Portfolio
+  /** False when the shown prices are a snapshot (feed down or pair dropped) */
+  pricesLive?: boolean
   onClose: () => void
 }
+
+// Backstop above the /api proxy's own 180 s upstream timeout
+const BUY_TIMEOUT_MS = 200_000
+// Allowed clock difference when matching the recorded position's entry_time
+const ENTRY_TIME_SKEW_MS = 60_000
 
 // External link icon component - memoized to prevent re-renders
 const ExternalLinkIcon = memo(function ExternalLinkIcon({
@@ -92,12 +123,25 @@ const HintIcon = memo(function HintIcon({
   )
 })
 
-export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
+export function PortfolioModal({
+  portfolio: p,
+  pricesLive = true,
+  onClose,
+}: PortfolioModalProps) {
   const isProfitable = p.expected_profit > 0.001
-  const coverageBg = getCoverageBg(p.coverage)
+  // expected_profit is $ per share pair (after fees); total_cost is the price
+  // of one share of each leg
+  const returnPct =
+    p.total_cost > 0 ? (p.expected_profit / p.total_cost) * 100 : 0
+  const coverageBg = getReturnBg(netReturn(p))
 
   // Buy flow state
-  const { status, loading: walletLoading, unlock } = useWallet()
+  const {
+    status,
+    loading: walletLoading,
+    unlock,
+    refresh: refreshWallet,
+  } = useWallet()
   const [buyStep, setBuyStep] = useState<BuyStep>('idle')
   const [amount, setAmount] = useState('10')
   const [password, setPassword] = useState('')
@@ -106,6 +150,9 @@ export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
   const [result, setResult] = useState<TradeResult | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [executionStep, setExecutionStep] = useState('')
+  const [checking, setChecking] = useState(false)
+  const [outcomeCheck, setOutcomeCheck] = useState<OutcomeCheck | null>(null)
+  const buyStartedAtRef = useRef(0)
 
   const apiBase = getApiBaseUrl()
   const MIN_AMOUNT = 5
@@ -115,17 +162,24 @@ export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
   const meetsMinimum = amountNum >= MIN_AMOUNT
   const needsUnlock = !walletLoading && !status?.unlocked
 
+  // Closing is blocked while a trade request is in flight
+  const requestClose = useCallback(() => {
+    if (buyStep === 'executing') return
+    onClose()
+  }, [buyStep, onClose])
+
   // ESC key handler
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (buyStep !== 'idle' && buyStep !== 'executing') {
-          setBuyStep('idle')
-          setError(null)
-          setUnlockError(null)
-        } else if (buyStep === 'idle') {
-          onClose()
-        }
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      if (buyStep === 'executing') return
+      if (buyStep === 'idle' || buyStep === 'unknown') {
+        onClose()
+      } else {
+        setBuyStep('idle')
+        setError(null)
+        setUnlockError(null)
       }
     },
     [onClose, buyStep]
@@ -183,16 +237,62 @@ export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
     }
   }
 
+  // After an unknown outcome: re-read the wallet and look for a position
+  // recorded for this pair since the buy started.
+  const checkOutcome = useCallback(async () => {
+    setChecking(true)
+    try {
+      const [, positionsRes] = await Promise.allSettled([
+        refreshWallet(),
+        fetch(`${apiBase}/positions`),
+      ])
+      if (positionsRes.status !== 'fulfilled' || !positionsRes.value.ok) {
+        setOutcomeCheck('failed')
+        return
+      }
+      const data = await readJson(positionsRes.value)
+      // An unreadable body is a failed check, not "no new position"
+      if (!Array.isArray(data?.positions)) {
+        setOutcomeCheck('failed')
+        return
+      }
+      const list = data.positions
+      const since = buyStartedAtRef.current - ENTRY_TIME_SKEW_MS
+      const found = list.some(
+        (pos: { pair_id?: string; entry_time?: string }) =>
+          pos?.pair_id === p.pair_id &&
+          Date.parse(pos.entry_time ?? '') >= since
+      )
+      setOutcomeCheck(found ? 'found' : 'none')
+    } finally {
+      setChecking(false)
+    }
+  }, [apiBase, p.pair_id, refreshWallet])
+
+  const enterUnknown = (reason: string) => {
+    setError(reason)
+    setOutcomeCheck(null)
+    setBuyStep('unknown')
+    checkOutcome()
+  }
+
   const handleBuy = async () => {
-    if (!hasSufficientBalance || !meetsMinimum) return
+    if (!hasSufficientBalance || !meetsMinimum || buyStep === 'executing')
+      return
 
     setBuyStep('executing')
     setError(null)
+    setResult(null)
     setExecutionStep('Splitting target position...')
+    buyStartedAtRef.current = Date.now()
 
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), BUY_TIMEOUT_MS)
+    let res: Response
+    let data: Awaited<ReturnType<typeof readJson>>
     try {
       const settings = getOrderSettings()
-      const res = await fetch(`${apiBase}/trading/buy-pair`, {
+      res = await fetch(`${apiBase}/trading/buy-pair`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -207,28 +307,62 @@ export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
           skip_clob_sell: false,
           slippage: settings.slippage,
         }),
+        signal: controller.signal,
       })
+      data = await readJson(res)
+    } catch {
+      enterUnknown('No answer from the backend (connection lost or timed out).')
+      return
+    } finally {
+      clearTimeout(timer)
+    }
 
-      const data = await res.json()
+    // 5xx (incl. proxy 502/504) or an unreadable body: outcome unknown
+    if (res.status >= 500 || (res.ok && !data)) {
+      enterUnknown(errorDetail(data, `Backend error (HTTP ${res.status}).`))
+      return
+    }
 
-      if (!res.ok) {
-        throw new Error(data.detail || 'Trade failed')
-      }
+    // 4xx: rejected before trading (e.g. 400 market not tradable)
+    if (!res.ok) {
+      setError(errorDetail(data, 'Trade failed'))
+      setBuyStep('error')
+      return
+    }
 
-      setResult(data)
-      // Partial success: at least one split went through — show success view with warnings
-      const anySplit = data.target?.split_tx || data.cover?.split_tx
-      if (data.success || anySplit) {
-        setBuyStep('success')
-      } else {
-        setError(data.target?.error || data.cover?.error || 'Trade failed')
-        setBuyStep('error')
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Trade failed')
+    const trade = data as unknown as TradeResult
+    trade.target = trade.target ?? {}
+    trade.cover = trade.cover ?? {}
+    setResult(trade)
+    refreshWallet()
+    // Partial success: at least one split went through — show success view with warnings
+    const anySplit = trade.target.split_tx || trade.cover.split_tx
+    if (trade.success || anySplit) {
+      setBuyStep('success')
+    } else {
+      setError(trade.target.error || trade.cover.error || 'Trade failed')
       setBuyStep('error')
     }
   }
+
+  // Success-view summary
+  const targetBought = !!result?.target.split_tx
+  const coverBought = !!result?.cover.split_tx
+  const oneLegOnly = !!result && targetBought !== coverBought
+  const sellPending =
+    !!result &&
+    (isPendingLeg(result) ||
+      isPendingLeg(result.target) ||
+      isPendingLeg(result.cover))
+  const resultNeedsAttention =
+    oneLegOnly || sellPending || !!result?.warnings?.length
+  const resultTitle = oneLegOnly
+    ? `Only the ${targetBought ? 'target' : 'cover'} leg was bought — position is unhedged`
+    : sellPending
+      ? SELL_PENDING_MESSAGE
+      : result?.warnings?.length
+        ? 'Tokens Acquired — Unwanted Side Not Sold'
+        : 'Purchase Complete'
 
   const handleCancelBuy = () => {
     setBuyStep('idle')
@@ -240,7 +374,7 @@ export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      onClick={onClose}
+      onClick={requestClose}
     >
       {/* Backdrop with blur */}
       <div className="absolute inset-0 bg-void/80 backdrop-blur-sm" />
@@ -256,8 +390,14 @@ export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
         {/* Close button */}
         <div className="absolute top-3 right-3">
           <button
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-text-muted hover:text-text-primary hover:bg-surface-elevated transition-colors"
+            onClick={requestClose}
+            disabled={buyStep === 'executing'}
+            title={
+              buyStep === 'executing'
+                ? 'Wait for the trade to finish'
+                : 'Close (Esc)'
+            }
+            className="p-1.5 rounded-lg text-text-muted hover:text-text-primary hover:bg-surface-elevated transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <svg
               className="w-5 h-5"
@@ -414,8 +554,12 @@ export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
                 <p
                   className={`text-base font-mono font-semibold ${isProfitable ? 'text-emerald' : 'text-rose'}`}
                 >
-                  {isProfitable ? '+' : ''}
-                  {(p.expected_profit * 100).toFixed(1)}%
+                  {returnPct > 0 ? '+' : ''}
+                  {returnPct.toFixed(1)}%
+                </p>
+                <p className="text-[10px] text-text-muted font-mono">
+                  {p.expected_profit >= 0 ? '+' : '−'}$
+                  {Math.abs(p.expected_profit).toFixed(3)} per share pair
                 </p>
               </div>
             </div>
@@ -427,9 +571,14 @@ export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
                 </span>
               </div>
             )}
+            {!pricesLive && (
+              <p className="text-[10px] text-amber text-center">
+                Prices are not live — showing the last values received
+              </p>
+            )}
             <p className="text-[10px] text-text-muted/70 text-center">
-              * Estimates based on current prices, actual results may vary due
-              to liquidity
+              * Return = expected profit after fees ÷ total cost. Estimates
+              based on current prices; actual results may vary due to liquidity
             </p>
           </div>
 
@@ -602,9 +751,9 @@ export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
             <div className="space-y-3 pt-2 border-t border-border">
               <div className="flex items-center gap-2">
                 <div
-                  className={`w-8 h-8 ${result.warnings?.length ? 'bg-amber-500/20' : 'bg-emerald/20'} rounded-full flex items-center justify-center`}
+                  className={`w-8 h-8 ${resultNeedsAttention ? 'bg-amber-500/20' : 'bg-emerald/20'} rounded-full flex items-center justify-center shrink-0`}
                 >
-                  {result.warnings?.length ? (
+                  {resultNeedsAttention ? (
                     <svg
                       className="w-4 h-4 text-amber-500"
                       fill="none"
@@ -636,16 +785,36 @@ export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
                 </div>
                 <div>
                   <p className="text-sm font-medium text-text-primary">
-                    {result.warnings?.length
-                      ? 'Tokens Acquired — Sell Pending'
-                      : 'Purchase Complete'}
+                    {resultTitle}
                   </p>
                   <p className="text-xs text-text-muted">
-                    Spent ${result.total_spent.toFixed(2)} · Balance: $
-                    {result.final_balances.pusd.toFixed(2)}
+                    {typeof result.total_spent === 'number' &&
+                      `Spent $${result.total_spent.toFixed(2)}`}
+                    {typeof result.final_balances?.pusd === 'number' &&
+                      ` · Balance: $${result.final_balances.pusd.toFixed(2)}`}
                   </p>
                 </div>
               </div>
+
+              {oneLegOnly && (
+                <div className="bg-rose/10 border border-rose/25 rounded-lg p-2 space-y-1">
+                  <p className="text-rose text-xs">
+                    The {targetBought ? 'cover' : 'target'} split failed
+                    {(targetBought ? result.cover.error : result.target.error)
+                      ? `: ${targetBought ? result.cover.error : result.target.error}`
+                      : ''}
+                    . You hold one leg with no hedge — exit it from Positions or
+                    hedge it yourself.
+                  </p>
+                </div>
+              )}
+
+              {sellPending && (
+                <p className="text-amber-500 text-xs">
+                  The exchange accepted a sell that hasn&apos;t filled yet.
+                  Positions shows when it completes.
+                </p>
+              )}
 
               {result.warnings && result.warnings.length > 0 && (
                 <div className="bg-amber-500/10 border border-amber-500/25 rounded-lg p-2 space-y-1">
@@ -678,12 +847,112 @@ export function PortfolioModal({ portfolio: p, onClose }: PortfolioModalProps) {
                 </div>
               )}
 
-              <button
-                onClick={onClose}
-                className="w-full py-2 px-3 bg-surface-elevated hover:bg-surface border border-border rounded-lg text-text-primary text-sm transition-colors"
-              >
-                Done
-              </button>
+              <div className="flex gap-2">
+                <button
+                  onClick={onClose}
+                  className="flex-1 py-2 px-3 bg-surface-elevated hover:bg-surface border border-border rounded-lg text-text-primary text-sm transition-colors"
+                >
+                  Done
+                </button>
+                {resultNeedsAttention && (
+                  <Link
+                    href="/positions"
+                    className="flex-1 py-2 px-3 text-center border border-cyan/40 text-cyan hover:bg-cyan/10 rounded-lg text-sm transition-colors"
+                  >
+                    Open Positions
+                  </Link>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Unknown outcome */}
+          {buyStep === 'unknown' && (
+            <div className="space-y-3 pt-2 border-t border-border">
+              <div className="flex items-start gap-2">
+                <div className="w-8 h-8 bg-amber-500/20 rounded-full flex items-center justify-center shrink-0">
+                  <svg
+                    className="w-4 h-4 text-amber-500"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={2}
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+                    />
+                  </svg>
+                </div>
+                <div>
+                  <p className="text-sm font-medium text-text-primary">
+                    Outcome unknown — check Positions
+                  </p>
+                  <p className="text-xs text-text-muted">{error}</p>
+                  <p className="text-xs text-text-muted mt-1">
+                    The backend may still be finishing the trade and recording
+                    the position. Buying again now could buy this pair twice.
+                  </p>
+                </div>
+              </div>
+
+              <div className="text-xs rounded-lg px-2 py-1.5 bg-surface-elevated border border-border">
+                {checking ? (
+                  <span className="text-text-muted">
+                    Checking wallet and positions...
+                  </span>
+                ) : outcomeCheck === 'found' ? (
+                  <span className="text-emerald">
+                    A new position for this pair was recorded — the trade went
+                    through. See Positions for its legs.
+                  </span>
+                ) : outcomeCheck === 'none' ? (
+                  <span className="text-amber-500">
+                    No new position for this pair yet. The trade may still be
+                    running; check again in a minute.
+                  </span>
+                ) : outcomeCheck === 'failed' ? (
+                  <span className="text-rose">
+                    Couldn&apos;t load positions. Check again once the backend
+                    is reachable.
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="flex gap-2">
+                <button
+                  onClick={onClose}
+                  className="flex-1 py-2 px-3 border border-border rounded-lg text-text-muted text-sm"
+                >
+                  Close
+                </button>
+                <button
+                  onClick={checkOutcome}
+                  disabled={checking}
+                  className="flex-1 py-2 px-3 border border-border rounded-lg text-text-primary text-sm disabled:opacity-50"
+                >
+                  Check again
+                </button>
+                <Link
+                  href="/positions"
+                  className="flex-1 py-2 px-3 text-center bg-cyan hover:bg-cyan/90 rounded-lg text-void text-sm font-medium"
+                >
+                  Open Positions
+                </Link>
+              </div>
+
+              {outcomeCheck === 'none' && !checking && (
+                <button
+                  onClick={() => {
+                    setBuyStep('input')
+                    setError(null)
+                  }}
+                  className="w-full text-[11px] text-text-muted hover:text-rose underline"
+                >
+                  Nothing showed up — buy again anyway
+                </button>
+              )}
             </div>
           )}
 

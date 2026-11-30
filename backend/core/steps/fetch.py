@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 from loguru import logger
 
-from core.http_retry import fetch_json_with_retry
+from core.http_retry import PermanentError, fetch_json_with_retry
 from core.markets import SUPPORTED_MARKET_VERSIONS, is_supported_version
 from core.paths import GAMMA_API_BASE_URL
 
@@ -150,7 +150,8 @@ async def enrich_fees(
     ids = list(fee_bearing.keys())
     for i in range(0, len(ids), 50):
         batch = ids[i : i + 50]
-        params = [("id", mid) for mid in batch]
+        # Without an explicit limit keyset returns only 20 of the ids
+        params = [("id", mid) for mid in batch] + [("limit", len(batch))]
         try:
             payload = await fetch_json_with_retry(
                 client, "/markets/keyset", params=params
@@ -203,8 +204,16 @@ async def fetch_events(
         all_events: dict[str, dict[str, Any]] = {}  # Dedupe by event ID
 
         for tag_slug in tags:
-            # Get tag ID
-            tag = await fetch_json_with_retry(client, f"/tags/slug/{tag_slug}")
+            # Get tag ID. Gamma answers an unknown slug with 404: skip that
+            # tag instead of aborting the fetch for the others. Any other
+            # error aborts, so a partial fetch never retires groups.
+            try:
+                tag = await fetch_json_with_retry(client, f"/tags/slug/{tag_slug}")
+            except PermanentError as e:
+                if e.status != 404:
+                    raise
+                logger.warning(f"Tag '{tag_slug}' not found ({e}), skipping")
+                continue
             if not tag:
                 logger.warning(f"Tag '{tag_slug}' not found, skipping")
                 continue

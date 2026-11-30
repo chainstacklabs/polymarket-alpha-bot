@@ -15,7 +15,7 @@ from web3 import Web3
 from loguru import logger
 
 from core.wallet.storage import WalletStorage
-from core.wallet.contracts import CONTRACTS, ERC20_ABI
+from core.wallet.contracts import CONTRACTS, ERC20_ABI, neg_risk_adapter_approved
 
 # Approvals per relayed transaction. The relayer rejected all 17 in one batch
 # (Cloudflare 400) and accepted batches of 4 (2026-11-23, SDK 0.20.0).
@@ -122,7 +122,13 @@ class WalletManager:
     def set_relayer(
         self, relayer_api_key: str, relayer_address: str, password: str
     ) -> None:
-        """Attach/replace relayer credentials on an existing wallet."""
+        """Attach/replace relayer credentials on an existing wallet.
+
+        The relayer key is encrypted with `password`, so it must be the
+        wallet's: a different one would leave a key the next unlock can't
+        decrypt. Raises InvalidPassword if it doesn't decrypt the signing key.
+        """
+        self.storage.decrypt(password)
         self.storage.set_relayer(relayer_api_key, relayer_address, password)
         if self.is_unlocked:
             self._relayer_key = relayer_api_key
@@ -175,9 +181,10 @@ class WalletManager:
         """Deploy the deposit wallet + set trading approvals (gasless via relayer).
 
         Idempotent: the SDK no-ops if already deployed/approved. Persists the
-        derived deposit-wallet address. Returns it.
+        derived deposit-wallet address. Returns it. Blocking (relayer
+        confirmations): run it in a worker thread.
         """
-        from core.trading.secure_client import get_secure_client
+        from core.trading.secure_client import close_client, get_secure_client
 
         client = get_secure_client(self)
         if client is None:
@@ -185,25 +192,34 @@ class WalletManager:
                 "Could not init trading client (unlock + relayer key required)"
             )
 
-        # SecureClient.create() already deploys the deposit wallet
-        # (setup_gasless_wallet/is_gasless_ready are deprecated no-ops).
-        deposit_address = str(client.wallet)
-        # Persist first: the wallet exists even if approvals fail, and the
-        # dashboard's Approve button can retry them.
-        self.storage.set_deposit_wallet(deposit_address)
         try:
-            self._set_approvals(client)
-        except Exception as e:
-            logger.warning(
-                f"Trading approvals incomplete for {deposit_address}; "
-                f"retry with POST /wallet/approve-contracts: {e}"
-            )
+            # SecureClient.create() already deploys the deposit wallet
+            # (setup_gasless_wallet/is_gasless_ready are deprecated no-ops).
+            deposit_address = str(client.wallet)
+            # Persist first: the wallet exists even if approvals fail, and the
+            # dashboard's Approve button can retry them.
+            self.storage.set_deposit_wallet(deposit_address, owner=client.signer)
+            try:
+                self._set_approvals(
+                    client,
+                    neg_risk_adapter_approved(self._get_web3(), deposit_address),
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Trading approvals incomplete for {deposit_address}; "
+                    f"retry with POST /wallet/approve-contracts: {e}"
+                )
+        finally:
+            close_client(client)
         logger.info(f"Deposit wallet ready: {deposit_address}")
         return deposit_address
 
     @staticmethod
-    def _set_approvals(client) -> int:
+    def _set_approvals(client, neg_risk_adapter_approved: Optional[bool]) -> int:
         """Grant the SDK's missing trading approvals in small relayed batches.
+
+        Also grants the NegRiskAdapter CTF approval the SDK leaves out (needed
+        to sell on neg-risk markets) unless `neg_risk_adapter_approved` is True.
 
         `setup_trading_approvals()` sends every missing approval (17 on a new
         wallet) as one relayed batch, which the relayer rejects (Cloudflare
@@ -228,6 +244,15 @@ class WalletManager:
             )
             for a in missing.erc1155
         ]
+        # Missing, or unknown (no RPC): granting it twice is harmless.
+        if neg_risk_adapter_approved is not True:
+            calls.append(
+                erc1155_set_approval_for_all_call(
+                    token_address=CONTRACTS["CTF"],
+                    operator=CONTRACTS["NEG_RISK_ADAPTER"],
+                    approved=True,
+                )
+            )
         batches = [
             calls[i : i + APPROVAL_BATCH_SIZE]
             for i in range(0, len(calls), APPROVAL_BATCH_SIZE)
@@ -242,17 +267,23 @@ class WalletManager:
         """Set trading approvals on the deposit wallet via the relayer.
 
         Raises if a batch fails, so the caller sees the relayer's error.
+        Blocking (relayer confirmations): run it in a worker thread.
         """
-        from core.trading.secure_client import get_secure_client
+        from core.trading.secure_client import close_client, get_secure_client
 
         client = get_secure_client(self)
         if client is None:
             raise ValueError(
                 "Could not init trading client (unlock + relayer key required)"
             )
-        deposit_address = str(client.wallet)
-        self.storage.set_deposit_wallet(deposit_address)
-        self._set_approvals(client)
+        try:
+            deposit_address = str(client.wallet)
+            self.storage.set_deposit_wallet(deposit_address, owner=client.signer)
+            self._set_approvals(
+                client, neg_risk_adapter_approved(self._get_web3(), deposit_address)
+            )
+        finally:
+            close_client(client)
         return deposit_address
 
     # ── on-chain reads (deposit wallet; no unlock needed) ────────────────
@@ -301,6 +332,10 @@ class WalletManager:
                 state = client.get_trading_approvals_state(wallet=deposit)
         except Exception as e:
             logger.warning(f"Could not read trading approvals for {deposit}: {e}")
+            return False
+        # Not in the SDK's set; unknown (failed read) is not approved, as in
+        # _set_approvals.
+        if neg_risk_adapter_approved(self._get_web3(), deposit) is not True:
             return False
         return state.is_fully_approved
 

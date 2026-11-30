@@ -9,6 +9,10 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
 
 
+class InvalidPassword(ValueError):
+    """The password doesn't decrypt the stored key."""
+
+
 def _derive_key(password: str, salt: bytes) -> bytes:
     """Derive 256-bit key from password using PBKDF2."""
     kdf = PBKDF2HMAC(
@@ -58,4 +62,4 @@ def decrypt_private_key(encrypted_b64: str, salt_b64: str, password: str) -> str
         plaintext = aesgcm.decrypt(nonce, ciphertext, None)
         return plaintext.decode()
     except InvalidTag:
-        raise ValueError("Invalid password")
+        raise InvalidPassword("Invalid password")

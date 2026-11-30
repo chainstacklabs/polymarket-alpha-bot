@@ -39,9 +39,12 @@ export interface Portfolio {
   expected_fees?: number
   profit?: number
   profit_pct?: number
-  coverage: number
+  coverage: number // display only: no sort, filter or tier uses it
   loss_probability: number
   expected_profit: number
+  net_return?: number // expected_profit / total_cost
+  min_liquidity?: number // Gamma liquidity of the thinner leg, $
+  prices_live?: boolean // both legs at a fresh live ask (absent: not live)
 
   // Tier
   tier: number

@@ -8,11 +8,37 @@ split/merge/redeem — we just orchestrate it.
 
 """
 
+import os
 from typing import Optional
 
 from loguru import logger
 
 from core.wallet.manager import WalletManager
+
+
+def sdk_environment():
+    """The SDK's production environment, with RPC reads on CHAINSTACK_NODE.
+
+    The SDK reads balances over its own default RPC (polygon.drpc.org) before
+    a merge and doesn't expose a setting for it; when that host is down or
+    unreachable, merges fail. Swap in the configured node. Uses the SDK's
+    private environment builder (pinned SDK version, covered by a test);
+    falls back to the default if that changes.
+    """
+    from polymarket import PRODUCTION
+
+    rpc = os.environ.get("CHAINSTACK_NODE", "").strip()
+    if not rpc:
+        return PRODUCTION
+    try:
+        from dataclasses import replace
+
+        from polymarket.environments import _create_environment
+
+        config = replace(PRODUCTION._config, rpc_url=rpc)
+        return _create_environment(name=PRODUCTION.name, config=config)
+    except Exception:
+        return PRODUCTION
 
 
 def get_secure_client(wallet: WalletManager) -> Optional[object]:
@@ -21,7 +47,8 @@ def get_secure_client(wallet: WalletManager) -> Optional[object]:
     Returns None if the wallet is locked, has no relayer credentials, or the
     SDK fails to authenticate. The returned client acts for the signer's
     deposit wallet (sigtype 3) — SecureClient.create defaults ``wallet`` to the
-    signer's derived deposit-wallet address.
+    signer's derived deposit-wallet address. Close it with `close_client`
+    when done: each client holds open HTTP connections.
     """
     try:
         from polymarket import SecureClient
@@ -46,7 +73,19 @@ def get_secure_client(wallet: WalletManager) -> Optional[object]:
         return SecureClient.create(
             private_key=eoa_key,
             api_key=RelayerApiKey(key=relayer_key, address=relayer_address),
+            environment=sdk_environment(),
         )
     except Exception as e:
         logger.error(f"SecureClient init error: {e}")
         return None
+
+
+def close_client(client: Optional[object]) -> None:
+    """Close a client from `get_secure_client` (its HTTP connections). Never raises."""
+    close = getattr(client, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except Exception as e:
+        logger.warning(f"SecureClient close failed: {e}")

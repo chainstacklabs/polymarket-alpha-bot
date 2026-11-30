@@ -33,9 +33,12 @@ HOW IT WORKS
        analysis says "invalid", "mismatch", "different person", ...
     5. Keep pairs with viability_score >= 0.90 and is_valid=true
 
-    Production caches verdicts in SQLite by pair_id and re-checks them when
-    VALIDATION_PROMPT_VERSION changes. This script has no cache: every pair
-    that passes the rules is sent to the LLM, so no prompt-version logic.
+    Production caches every explicit verdict (valid or invalid) in SQLite by
+    pair_id and only reuses verdicts of the current VALIDATION_PROMPT_VERSION.
+    A failed call (timeout, HTTP error, unparseable reply, pair missing from
+    the reply) gives no verdict: nothing is cached, the pair is left out and
+    counted as llm_failed, and the next run sends it again. This script has
+    no cache: every pair that passes the rules is sent to the LLM.
 
 INPUT
     data/04_expand_pairs/<run_timestamp>/pairs.json (latest run, or --run)
@@ -81,8 +84,10 @@ INPUT_DIR = DATA_DIR / "04_expand_pairs"
 OUTPUT_DIR = DATA_DIR / "05_validate_pairs"
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-LLM_TIMEOUT = 60.0
+# Reasoning models validating a 32-pair batch can think for minutes
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT_SECONDS", "180"))
 LLM_MAX_RETRIES = 3
+RETRY_STATUS = (429, 502, 503, 504)  # rate limit / gateway errors: back off
 
 BATCH_SIZE = 32  # pairs per LLM call
 MAX_CONCURRENT_BATCHES = 10
@@ -639,24 +644,35 @@ def build_prompt(batch: list[dict]) -> str:
 # =============================================================================
 
 
+# A markdown code fence: ``` optionally followed by a language tag (json,
+# JSON, ...), the body, then the closing ``` (missing when the reply was cut).
+_FENCE = re.compile(r"```[ \t]*[A-Za-z]*[ \t]*\r?\n?(.*?)(?:```|\Z)", re.DOTALL)
+
+
 def extract_json_from_response(text: str) -> dict | None:
-    """Parse JSON from an LLM reply (handles ```json fences and extra text)."""
+    """Parse a JSON object from an LLM reply: inside any code fence (any or no
+    language tag, closed or not), raw, or embedded in text. Non-dicts → None."""
     text = text.strip()
-    if "```json" in text:
-        text = text.split("```json")[1]
-    if "```" in text:
-        text = text.split("```")[0]
-    text = text.strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
-    match = re.search(r"\{[\s\S]*\}", text)
-    if match:
+    candidates = []
+    fence = _FENCE.search(text)
+    if fence:
+        candidates.append(fence.group(1).strip())
+    candidates.append(text)
+    for candidate in candidates:
         try:
-            return json.loads(match.group())
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
         except json.JSONDecodeError:
             pass
+        match = re.search(r"\{[\s\S]*\}", candidate)
+        if match:
+            try:
+                parsed = json.loads(match.group())
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
     return None
 
 
@@ -689,45 +705,62 @@ async def complete(client: httpx.AsyncClient, model: str, prompt: str) -> str:
             raise LLMEmptyReply(f"LLM {model} returned no text ({reason})")
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
-            if status == 429:
-                await asyncio.sleep(2**attempt)
+            if status in RETRY_STATUS and attempt < LLM_MAX_RETRIES - 1:
+                await asyncio.sleep(2 ** (attempt + 1))
                 continue
             if status in (401, 403):
                 raise LLMAuthError(f"OpenRouter rejected the key (HTTP {status})") from e
             raise
         except httpx.RequestError:
             if attempt < LLM_MAX_RETRIES - 1:
-                await asyncio.sleep(1)
+                await asyncio.sleep(2 ** (attempt + 1))
                 continue
             raise
     raise RuntimeError(f"Failed after {LLM_MAX_RETRIES} attempts")
 
 
+def is_explicit_verdict(entry: object) -> bool:
+    """A reply entry with a pair_id and a boolean is_valid; a positive one
+    also needs a finite numeric viability_score. Anything else counts as no verdict
+    (production caches nothing and retries the pair); an explicit negative is
+    kept even without a score."""
+    if not isinstance(entry, dict) or not entry.get("pair_id"):
+        return False
+    if not isinstance(entry.get("is_valid"), bool):
+        return False
+    if entry["is_valid"]:
+        try:
+            score = float(entry.get("viability_score"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(score):  # "Infinity" would pass any threshold
+            return False
+    return True
+
+
 async def validate_batch(
     client: httpx.AsyncClient, model: str, pairs: list[dict], batch_num: int
 ) -> dict[str, dict]:
-    """Validate one batch; on failure every pair in it is marked invalid."""
+    """Validate one batch → {pair_id: verdict} for the pairs the model answered.
+
+    A failed call returns {}: no pair is marked invalid (production caches
+    nothing and retries them next run).
+    """
     try:
         result = extract_json_from_response(await complete(client, model, build_prompt(pairs)))
-        if not result or "validations" not in result:
+        if not result or not isinstance(result.get("validations"), list):
             log.warning(f"Batch {batch_num}: Failed to parse LLM response")
-            return {
-                p["pair_id"]: {
-                    "viability_score": 0,
-                    "is_valid": False,
-                    "temporal_valid": False,
-                    "logical_valid": False,
-                    "rejection_reason": "LLM validation failed",
-                }
-                for p in pairs
-            }
-        return {v["pair_id"]: v for v in result.get("validations", [])}
+            return {}
+        return {
+            str(v["pair_id"]): v
+            for v in result["validations"]
+            if is_explicit_verdict(v)
+        }
     except LLMAuthError:
         raise
     except Exception as e:
-        log.error(f"Batch {batch_num} error: {e}")
-        failed = {"viability_score": 0, "is_valid": False, "rejection_reason": f"Error: {e}"}
-        return {p["pair_id"]: dict(failed) for p in pairs}
+        log.error(f"Batch {batch_num} error (retried next run): {e}")
+        return {}
 
 
 # =============================================================================
@@ -759,6 +792,7 @@ async def validate_pairs(
             "new_validated": 0,
         }
 
+    sent_ids = {p["pair_id"] for p in pairs_to_validate}
     batches = [
         (pairs_to_validate[i : i + batch_size], i // batch_size + 1)
         for i in range(0, len(pairs_to_validate), batch_size)
@@ -772,14 +806,23 @@ async def validate_pairs(
         async with semaphore:
             validations = await validate_batch(client, model, batch, num)
         for pair in batch:
-            validation = validations.get(pair["pair_id"], {})
-            llm_valid = validation.get("is_valid", False)
+            validation = validations.get(pair["pair_id"])
+            if validation is None:
+                continue  # no verdict: production caches nothing, retries next run
+            llm_valid = validation.get("is_valid") is True
             if llm_valid and should_auto_reject(validation.get("brief_analysis", "")):
                 validation["is_valid"] = False
                 validation["rejection_reason"] = "Auto-rejected: analysis contains invalid keywords"
                 llm_valid = False
+            try:
+                score = float(validation.get("viability_score", 0) or 0)
+            except (TypeError, ValueError):
+                score = 0.0
+            validation["viability_score"] = score
+            validation["is_valid"] = llm_valid
+            # Production caches this verdict either way; it counts the valid ones
             if llm_valid:
-                new_validated += 1  # production caches these (score not yet checked)
+                new_validated += 1
         all_validations.update(validations)
         log.info(f"  Batch {num}/{len(batches)} ({len(batch)} pairs)")
 
@@ -789,12 +832,17 @@ async def validate_pairs(
     ) as client:
         await asyncio.gather(*[process_batch(client, b, n) for b, n in batches])
 
-    # Costly pairs got no verdict, so they count as "low_score" like in production.
+    # Costly pairs (never sent) and failed pairs get no verdict and are left
+    # out; only the failed ones count as llm_failed, like in production.
     validated = []
     reasons = {"temporal": 0, "logical": 0, "entity": 0, "low_score": 0, "llm_failed": 0}
     for pair in candidate_pairs:
-        validation = all_validations.get(pair["pair_id"], {})
-        score = validation.get("viability_score", 0)
+        validation = all_validations.get(pair["pair_id"])
+        if validation is None:
+            if pair["pair_id"] in sent_ids:
+                reasons["llm_failed"] += 1
+            continue
+        score = validation.get("viability_score", 0) or 0
         if score >= min_viability and validation.get("is_valid", False):
             validated.append({**pair, "_validation": validation})
         elif not validation.get("temporal_valid", True):
@@ -803,8 +851,6 @@ async def validate_pairs(
             reasons["logical"] += 1
         elif not validation.get("entity_valid", True):
             reasons["entity"] += 1
-        elif "LLM" in str(validation.get("rejection_reason", "")):
-            reasons["llm_failed"] += 1
         else:
             reasons["low_score"] += 1
 

@@ -17,6 +17,7 @@ from core.positions.redeem import (
     v1_payout_rates,
     v2_payout_rate,
 )
+from core.trading.units import floor_units, from_base_units
 from core.wallet.manager import WalletManager
 from core.wallet.contracts import CONTRACTS, CTF_ABI
 from server.price_aggregation import price_aggregation
@@ -364,7 +365,7 @@ class PositionService:
             results = [0.0] * len(token_ids)
             for i, data in enumerate(return_data):
                 balance_wei = int.from_bytes(data, "big")
-                results[valid_indices[i]] = balance_wei / 1e6
+                results[valid_indices[i]] = from_base_units(balance_wei)
 
             return results
 
@@ -389,7 +390,7 @@ class PositionService:
             Web3.to_checksum_address(self._token_holder),
             int(token_id),
         ).call()
-        return balance_wei / 1e6
+        return from_base_units(balance_wei)
 
     def _get_token_balance_single(self, token_id: str, protocol: str = "v1") -> float:
         """Query single token balance (fallback). 0.0 on any failure."""
@@ -634,7 +635,8 @@ class PositionService:
         ) as client:
             for i in range(0, len(uncached), 50):
                 batch = uncached[i : i + 50]
-                params = [("id", mid) for mid in batch]
+                # Without an explicit limit keyset returns only 20 of the ids
+                params = [("id", mid) for mid in batch] + [("limit", len(batch))]
                 # Inline retry: 3 attempts with exponential backoff.
                 # Sync helper — can't use fetch_json_with_retry (async).
                 # Permanent 4xx (except 429) breaks early so we don't waste time.
@@ -844,74 +846,10 @@ class PositionService:
         """Invalidate the positions cache (call after mutations)."""
         self._positions_cache_time = 0
 
-    def _backfill_ctf_ids(self, entries: list[dict]) -> None:
-        """Backfill missing CTF token IDs by parsing split TX receipts."""
-
-        from core.trading.executor import TradingExecutor
-
-        needs_save = False
-        for entry in entries:
-            for side in ("target", "cover"):
-                ctf_key = f"{side}_ctf_token_ids"
-                tx_key = f"{side}_split_tx"
-                if self._parse_ctf_ids(entry.get(ctf_key, "")) or not entry.get(tx_key):
-                    continue
-                # Receipt parsing reads CTF TransferBatch logs; Protocol V2
-                # legs always store their IDs at buy time.
-                if entry.get(f"{side}_protocol") == "v2":
-                    continue
-                # Parse TX receipt for actual CTF token IDs
-                try:
-                    tx_hash = entry[tx_key]
-                    if not tx_hash.startswith("0x"):
-                        tx_hash = f"0x{tx_hash}"
-                    w3 = self._get_web3()
-                    receipt = w3.eth.get_transaction_receipt(tx_hash)
-                    if receipt is None:
-                        logger.warning(f"No receipt for TX {tx_hash}")
-                        continue
-                    ids = TradingExecutor.parse_ctf_token_ids_from_receipt(
-                        receipt, CONTRACTS["CTF"]
-                    )
-                    if ids:
-                        entry[ctf_key] = json.dumps(ids)
-                        needs_save = True
-                        logger.info(
-                            f"Backfilled {ctf_key} for {entry['position_id']}: {ids}"
-                        )
-                except Exception as e:
-                    logger.warning(f"Failed to backfill {ctf_key}: {e}")
-
-        if needs_save:
-            self._merge_backfill(entries)
-
-    def _merge_backfill(self, enriched_entries: list[dict]) -> list[dict]:
-        """Merge backfilled CTF IDs into stored positions."""
-        stored = self.storage.load_all()
-        backfill_map = {
-            e["position_id"]: e for e in enriched_entries if e.get("position_id")
-        }
-        for pos in stored:
-            updated = backfill_map.get(pos.get("position_id"))
-            if updated:
-                for key in (
-                    "target_ctf_token_ids",
-                    "cover_ctf_token_ids",
-                ):
-                    if self._parse_ctf_ids(
-                        updated.get(key, "")
-                    ) and not self._parse_ctf_ids(pos.get(key, "")):
-                        pos[key] = updated[key]
-        self.storage.save_all(stored)
-        return stored
-
     def _enrich_positions(self, entries: list[dict]) -> list[LivePosition]:
         """Enrich multiple positions with live data using batched queries."""
         if not entries:
             return []
-
-        # Backfill any missing CTF token IDs from TX receipts (one-time per position)
-        self._backfill_ctf_ids(entries)
 
         # Collect all token IDs we need to query
         token_ids = []
@@ -1016,7 +954,7 @@ class PositionService:
 
             # Estimate exit fees at current prices (unrealized P&L only --
             # realized P&L uses actual CLOB proceeds which already net fees).
-            from core.fees import compute_fee
+            from core.fees import taker_fee
 
             target_fee_stub = self._fee_cache.get(
                 entry["target_market_id"], {"feesEnabled": False}
@@ -1024,12 +962,26 @@ class PositionService:
             cover_fee_stub = self._fee_cache.get(
                 entry["cover_market_id"], {"feesEnabled": False}
             )
+
             # Redeeming has no fees: only unresolved legs pay one to exit.
-            target_value = 0.0 if target_rates else target_wanted * target_price
-            cover_value = 0.0 if cover_rates else cover_wanted * cover_price
-            exit_fees = compute_fee(
-                target_value, target_price, target_fee_stub
-            ) + compute_fee(cover_value, cover_price, cover_fee_stub)
+            # Pairs merge for free (as `_calculate_pnl` values them); only
+            # the excess of either side is sold. The fee is charged on
+            # shares, not their dollar value.
+            def _exit_fee(wanted, unwanted, price, stub) -> float:
+                merged = min(wanted, unwanted)
+                return taker_fee(wanted - merged, price, stub) + taker_fee(
+                    unwanted - merged, 1 - price, stub
+                )
+
+            exit_fees = 0.0
+            if not target_rates:
+                exit_fees += _exit_fee(
+                    target_wanted, target_unwanted, target_price, target_fee_stub
+                )
+            if not cover_rates:
+                exit_fees += _exit_fee(
+                    cover_wanted, cover_unwanted, cover_price, cover_fee_stub
+                )
 
             current_value, pnl, pnl_pct = self._calculate_pnl(
                 cost,
@@ -1069,12 +1021,15 @@ class PositionService:
                     cover_clob_order_id=entry.get("cover_clob_order_id"),
                     cover_clob_filled=entry.get("cover_clob_filled", False),
                     notes=entry.get("notes"),
-                    target_balance=round(target_wanted, 4),
-                    cover_balance=round(cover_wanted, 4),
+                    # Floored to the chain's 6 decimals: a rounded-up
+                    # balance (4.999951 -> 5.0) is more than a sell or merge
+                    # of the full balance can spend.
+                    target_balance=floor_units(target_wanted),
+                    cover_balance=floor_units(cover_wanted),
                     target_current_price=target_price,
                     cover_current_price=cover_price,
-                    target_unwanted_balance=round(target_unwanted, 4),
-                    cover_unwanted_balance=round(cover_unwanted, 4),
+                    target_unwanted_balance=floor_units(target_unwanted),
+                    cover_unwanted_balance=floor_units(cover_unwanted),
                     state=state,
                     entry_net_cost=round(cost, 4),
                     realized_proceeds=realized_proceeds,

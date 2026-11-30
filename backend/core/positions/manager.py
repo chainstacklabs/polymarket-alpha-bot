@@ -16,7 +16,16 @@ from core.positions.service import (
     share_claim,
 )
 from core.positions.storage import PositionStorage
+from core.trading.units import from_base_units, to_base_units
 from core.wallet.manager import WalletManager
+
+# What the SDK raises when Gamma doesn't list the market as closed yet: its
+# redeem looks the market up with closed=True (polymarket-client 0.20.1).
+_GAMMA_NOT_CLOSED = "no market found"
+REDEEM_NOT_READY = (
+    "Polymarket hasn't marked this market closed yet; auto-redeem usually "
+    "pays within a minute — retry shortly"
+)
 
 
 @dataclass
@@ -30,11 +39,14 @@ class SellResult:
     filled: bool
     recovered_value: float  # pUSD received, as reported by the exchange
     error: Optional[str] = None
+    # Accepted by the exchange but the fill isn't known yet ("delayed").
+    pending: bool = False
+    order_status: Optional[str] = None
 
 
 @dataclass
 class MergeResult:
-    """Result of merging YES+NO tokens to USDC."""
+    """Result of merging YES+NO tokens back to pUSD."""
 
     success: bool
     market_id: str
@@ -53,6 +65,8 @@ class SideExitResult:
     sold_unwanted: float = 0.0  # Unwanted tokens sold via CLOB
     recovered: float = 0.0  # pUSD recovered: merged pairs + sale proceeds
     error: Optional[str] = None
+    # A sell was accepted but its fill isn't known yet (booked when it settles)
+    pending: bool = False
 
 
 @dataclass
@@ -104,8 +118,9 @@ class PositionManager:
         """Merge YES+NO tokens back to pUSD via a gasless relayer batch.
 
         Returns (tx_hash, error). The SDK resolves NegRisk routing internally.
+        Blocking (relayer confirmation): run it in a worker thread.
         """
-        from core.trading.secure_client import get_secure_client
+        from core.trading.secure_client import close_client, get_secure_client
 
         client = get_secure_client(self.wallet)
         if client is None:
@@ -114,7 +129,7 @@ class PositionManager:
         try:
             handle = client.merge_positions(
                 condition_id=condition_id,
-                amount=int(amount * 1e6),  # base units (6 decimals)
+                amount=to_base_units(amount),  # base units (6 decimals)
             )
             outcome = handle.wait()
             tx_hash = outcome.transaction_hash
@@ -124,6 +139,46 @@ class PositionManager:
             error_msg = str(e)
             logger.error(f"Merge error: {error_msg}")
             return None, error_msg
+        finally:
+            close_client(client)
+
+    def reconcile_pending_sells(self, position_id: Optional[str] = None) -> int:
+        """Book sells that settled after they were reported pending.
+
+        Looks each stored pending order up once; unresolved ones stay
+        pending. Storage books each order once even if two calls overlap.
+        Returns how many were settled. Blocking (CLOB HTTP): run it in a
+        worker thread. Never raises.
+        """
+        pending = list(self.storage.pending_sells(position_id))
+        if not pending or not self.wallet.is_unlocked:
+            return 0
+        from core.trading.clob import resolve_order
+        from core.trading.secure_client import close_client, get_secure_client
+
+        client = get_secure_client(self.wallet)
+        if client is None:
+            return 0
+        settled = 0
+        try:
+            for pid, item in pending:
+                try:
+                    entry = self.storage.get(pid) or {}
+                    market_id = entry.get(f"{item['side']}_market_id") or ""
+                    sale = resolve_order(
+                        client, item["order_id"], self.service.fee_stub(market_id)
+                    )
+                    if sale is not None and self.storage.settle_pending_sell(
+                        pid, item["order_id"], sale.filled, sale.proceeds
+                    ):
+                        settled += 1
+                except Exception as e:
+                    logger.warning(f"Pending sell {item['order_id']} check failed: {e}")
+        finally:
+            close_client(client)
+        if settled:
+            self.service.invalidate_cache()
+        return settled
 
     def _start_tracking(self, position_id: str) -> Optional[str]:
         """Older positions: seed share counts and sale proceeds from balances.
@@ -202,31 +257,28 @@ class PositionManager:
                 error=tracking_error,
             )
 
-        # Determine which tokens to sell
+        # Determine which tokens to sell. The unwanted token is the one the
+        # balance was read for (stored on-chain IDs first), not a fresh lookup.
+        entry = self.storage.get(position_id) or {}
         if side == "target":
             market_id = position.target_market_id
-            wanted_position = position.target_position
             if token_type == "wanted":
                 balance = position.target_balance
                 token_id = position.target_token_id
                 price = position.target_current_price
             else:  # unwanted
                 balance = position.target_unwanted_balance
-                # Get unwanted token ID
-                yes_id, no_id = self.service.get_market_token_ids(market_id)
-                token_id = no_id if wanted_position == "YES" else yes_id
+                token_id = self.service.unwanted_token_id(entry, side)
                 price = 1 - position.target_current_price
         else:  # cover
             market_id = position.cover_market_id
-            wanted_position = position.cover_position
             if token_type == "wanted":
                 balance = position.cover_balance
                 token_id = position.cover_token_id
                 price = position.cover_current_price
             else:  # unwanted
                 balance = position.cover_unwanted_balance
-                yes_id, no_id = self.service.get_market_token_ids(market_id)
-                token_id = no_id if wanted_position == "YES" else yes_id
+                token_id = self.service.unwanted_token_id(entry, side)
                 price = 1 - position.cover_current_price
 
         if balance < 0.01:
@@ -240,11 +292,33 @@ class PositionManager:
                 error=f"Insufficient balance: {balance:.4f}",
             )
 
-        # Execute sell via deposit-wallet (sigtype-3) client
-        from core.trading.secure_client import get_secure_client
+        # Execute sell via deposit-wallet (sigtype-3) client. Balances are
+        # floored to the chain's 6 decimals; orders carry 2-decimal sizes.
+        from core.trading.clob import sell_via_clob
+        from core.trading.secure_client import close_client, get_secure_client
+        from core.trading.units import floor_shares
 
-        client = get_secure_client(self.wallet)
-        if not client:
+        shares = floor_shares(balance)
+
+        def sell():
+            fee_market = self.service.fee_stub(market_id)  # Gamma read
+            client = get_secure_client(self.wallet)
+            if not client:
+                return None
+            try:
+                return sell_via_clob(
+                    client,
+                    token_id,
+                    shares,
+                    price,
+                    slippage=slippage,
+                    fee_market=fee_market,
+                )
+            finally:
+                close_client(client)
+
+        sale = await asyncio.to_thread(sell)
+        if sale is None:
             return SellResult(
                 success=False,
                 token_id=token_id,
@@ -254,17 +328,6 @@ class PositionManager:
                 recovered_value=0,
                 error="Trading client init failed (unlock + relayer key required)",
             )
-
-        from core.trading.clob import sell_via_clob
-
-        sale = sell_via_clob(
-            client,
-            token_id,
-            balance,
-            price,
-            slippage=slippage,
-            fee_market=self.service.fee_stub(market_id),
-        )
         filled = sale.filled > 0
 
         # Record what the exchange paid, so P&L sees the cash that replaced
@@ -277,6 +340,9 @@ class PositionManager:
             self.storage.add_realized_proceeds(position_id, sale.proceeds)
         if filled:
             self.storage.adjust_shares(position_id, side, token_type, -sale.filled)
+        elif sale.pending and sale.order_id:
+            # Booked by reconcile_pending_sells once it settles.
+            self.storage.add_pending_sell(position_id, side, token_type, sale.order_id)
 
         return SellResult(
             success=filled,
@@ -286,6 +352,8 @@ class PositionManager:
             filled=filled,
             recovered_value=round(sale.proceeds, 4),
             error=sale.error,
+            pending=sale.pending,
+            order_status=sale.status,
         )
 
     async def merge_position_tokens(
@@ -293,7 +361,7 @@ class PositionManager:
         position_id: str,
         side: str,  # "target" or "cover"
     ) -> MergeResult:
-        """Merge YES+NO tokens to USDC for a position side."""
+        """Merge YES+NO tokens back to pUSD for a position side."""
         # Get position with live data
         position = self.service.get_position(position_id)
         if not position:
@@ -358,7 +426,9 @@ class PositionManager:
                 error=f"Failed to fetch market info: {e}",
             )
 
-        tx_hash, error = self._merge_tokens(condition_id, mergeable)
+        tx_hash, error = await asyncio.to_thread(
+            self._merge_tokens, condition_id, mergeable
+        )
 
         if error:
             return MergeResult(
@@ -370,7 +440,7 @@ class PositionManager:
             )
 
         # Each merged YES+NO pair returns exactly 1 pUSD.
-        merged = int(mergeable * 1e6) / 1e6
+        merged = from_base_units(to_base_units(mergeable))
         self.storage.add_realized_proceeds(position_id, merged)
         self.storage.adjust_shares(position_id, side, "wanted", -merged)
         self.storage.adjust_shares(position_id, side, "unwanted", -merged)
@@ -378,7 +448,7 @@ class PositionManager:
         return MergeResult(
             success=True,
             market_id=market_id,
-            merged_amount=round(mergeable, 4),
+            merged_amount=merged,
             tx_hash=tx_hash,
             error=None,
         )
@@ -420,6 +490,7 @@ class PositionManager:
                 result.sold_wanted = sell.amount
                 result.recovered += sell.recovered_value
             else:
+                result.pending = result.pending or sell.pending
                 # Non-fatal: merge already recovered what it could
                 if result.error:
                     result.error += f"; Sell wanted failed: {sell.error}"
@@ -436,6 +507,7 @@ class PositionManager:
                 result.sold_unwanted = sell.amount
                 result.recovered += sell.recovered_value
             else:
+                result.pending = result.pending or sell.pending
                 if result.error:
                     result.error += f"; Sell unwanted failed: {sell.error}"
                 else:
@@ -479,14 +551,15 @@ class PositionManager:
         any_success = target_result.recovered > 0 or cover_result.recovered > 0
 
         messages = []
-        if target_result.merged > 0:
-            messages.append(f"Target: merged ${target_result.merged:.2f}")
-        if target_result.sold_wanted > 0:
-            messages.append(f"Target: sold {target_result.sold_wanted:.1f} tokens")
-        if cover_result.merged > 0:
-            messages.append(f"Cover: merged ${cover_result.merged:.2f}")
-        if cover_result.sold_wanted > 0:
-            messages.append(f"Cover: sold {cover_result.sold_wanted:.1f} tokens")
+        for label, side in (("Target", target_result), ("Cover", cover_result)):
+            if side.merged > 0:
+                messages.append(f"{label}: merged ${side.merged:.2f}")
+            if side.sold_wanted > 0:
+                messages.append(f"{label}: sold {side.sold_wanted:.1f} tokens")
+            if side.sold_unwanted > 0:
+                messages.append(
+                    f"{label}: sold {side.sold_unwanted:.1f} unwanted tokens"
+                )
 
         errors = []
         if target_result.error:
@@ -541,6 +614,8 @@ class PositionManager:
                 "filled": result.filled,
                 "recovered_value": result.recovered_value,
                 "error": result.error,
+                "pending": result.pending,
+                "order_status": result.order_status,
             }
             if result.success:
                 messages.append(f"Target: sold {result.amount:.2f} tokens")
@@ -564,6 +639,8 @@ class PositionManager:
                 "filled": result.filled,
                 "recovered_value": result.recovered_value,
                 "error": result.error,
+                "pending": result.pending,
+                "order_status": result.order_status,
             }
             if result.success:
                 messages.append(f"Cover: sold {result.amount:.2f} tokens")
@@ -589,6 +666,47 @@ class PositionManager:
                 "Trading client init failed (unlock + relayer key required)"
             )
         return client
+
+    def _redeem(
+        self, condition_id: str, protocol: str, token_ids: list[str]
+    ) -> list[str]:
+        """Redeem a resolved market's whole wallet balance. Returns tx hashes.
+
+        Blocking (relayer confirmation): run it in a worker thread. The SDK's
+        condition redeem finds the market on Gamma with closed=True, which
+        lags on-chain resolution. Protocol V2 positions can be redeemed by
+        position ID from on-chain balances instead; CTF markets can't, and
+        raise RuntimeError(REDEEM_NOT_READY).
+        """
+        from core.trading.secure_client import close_client
+
+        client = self._client()
+        try:
+            try:
+                handle = client.redeem_positions(condition_id=condition_id)
+                return [handle.wait().transaction_hash]
+            except Exception as e:
+                if _GAMMA_NOT_CLOSED not in str(e).lower():
+                    raise
+                if protocol != "v2":
+                    raise RuntimeError(REDEEM_NOT_READY) from e
+                logger.info(f"Gamma lags for {condition_id}; redeeming by position ID")
+            hashes = []
+            for token_id in token_ids:
+                try:
+                    handle = client.redeem_positions(position_id=token_id)
+                except Exception as e:
+                    if "no balance" in str(e).lower():
+                        continue  # this outcome isn't held
+                    raise
+                hashes.append(handle.wait().transaction_hash)
+            if not hashes:
+                raise RuntimeError(
+                    "No balance left to redeem (auto-redeem may have paid it)"
+                )
+            return hashes
+        finally:
+            close_client(client)
 
     def _market_credits(
         self, market_id: str, own: dict, own_balances: dict
@@ -661,16 +779,19 @@ class PositionManager:
                 if (c[0], c[1]) not in done
             ]
             if sum(c[2] for c in credits) > 0:
+                token_ids = [
+                    self.service.leg_token_id(entry, side, role)
+                    for role in ("wanted", "unwanted")
+                ]
                 try:
-                    client = self._client()
                     # The relayer takes seconds to confirm: wait in a thread
                     # so the server keeps answering other requests.
-                    outcome = await asyncio.to_thread(
-                        lambda: client.redeem_positions(
-                            condition_id=condition_id
-                        ).wait()
+                    tx_hashes += await asyncio.to_thread(
+                        self._redeem,
+                        condition_id,
+                        entry.get(f"{side}_protocol") or "v1",
+                        token_ids,
                     )
-                    tx_hashes.append(outcome.transaction_hash)
                 except Exception as e:
                     logger.error(f"Redeem error: {e}")
                     notes.append(f"{side}: redeem failed: {e}")

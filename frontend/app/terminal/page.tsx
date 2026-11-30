@@ -16,6 +16,7 @@ import { KeyboardShortcutsHelp } from '@/components/terminal/KeyboardShortcutsHe
 import { PortfolioTable } from '@/components/terminal/PortfolioTable'
 import { StatusIndicators } from '@/components/StatusIndicators'
 import { getApiBaseUrl } from '@/config/api-config'
+import { netReturn } from '@/config/tier-config'
 
 // =============================================================================
 // TYPES
@@ -55,15 +56,16 @@ export default function TerminalPage() {
 
   // Local UI state
   const [profitableOnly, setProfitableOnly] = useState(false)
-  const [selectedPortfolio, setSelectedPortfolio] = useState<Portfolio | null>(
-    null
-  )
+  // Snapshot of the pair the modal was opened for; the modal shows the live
+  // version of the same pair_id while it is still in the list.
+  const [openPortfolio, setOpenPortfolio] = useState<Portfolio | null>(null)
   const [filter, setFilter] = useState('')
   // Defer filter value to avoid blocking UI during expensive sort/filter operations
   const deferredFilter = useDeferredValue(filter)
 
-  // Keyboard navigation state
-  const [selectedIndex, setSelectedIndex] = useState<number>(-1)
+  // Keyboard navigation state: track the highlighted pair by id, since the
+  // list re-sorts on every price tick
+  const [highlightedId, setHighlightedId] = useState<string | null>(null)
   const [showHelp, setShowHelp] = useState(false)
 
   // Fixed density
@@ -151,20 +153,17 @@ export default function TerminalPage() {
       )
     })
 
-    // Multi-field sort: viability_score (desc), then expected_profit (desc)
-    // This keeps portfolios stable within each LLM confidence tier while
-    // allowing profitability ordering to update as prices change
+    // Same order as the backend: tier (asc), then net return after fees
+    // (desc), so it updates as prices change
     const sortFn = (a: Portfolio, b: Portfolio) => {
-      // Primary sort: viability_score descending (undefined values at end)
-      const aScore = a.viability_score ?? -1
-      const bScore = b.viability_score ?? -1
-      if (aScore !== bScore) {
-        return bScore - aScore // descending
+      if (a.tier !== b.tier) {
+        return a.tier - b.tier
       }
 
-      // Secondary sort: expected_profit descending
-      if (a.expected_profit !== b.expected_profit) {
-        return b.expected_profit - a.expected_profit // descending
+      const aReturn = netReturn(a)
+      const bReturn = netReturn(b)
+      if (aReturn !== bReturn) {
+        return bReturn - aReturn // descending
       }
 
       // Tie-breaker: pair_id for stable sorting
@@ -188,44 +187,56 @@ export default function TerminalPage() {
     return sortedPortfolios.filter((p) => favoriteSet.has(p.pair_id)).length
   }, [sortedPortfolios, favoriteSet])
 
-  // Clamp selectedIndex to valid range (computed during render, not in an effect)
-  const effectiveSelectedIndex =
-    sortedPortfolios.length === 0
-      ? -1
-      : Math.min(selectedIndex, sortedPortfolios.length - 1)
+  // Row index of the highlighted pair (computed during render)
+  const effectiveSelectedIndex = highlightedId
+    ? sortedPortfolios.findIndex((p) => p.pair_id === highlightedId)
+    : -1
 
-  // Keyboard shortcuts
+  // Transport up and the price feed delivering: while the feed is down every
+  // portfolio comes with prices_live false. Which rows are stale is shown by
+  // the table footer, per displayed row.
+  const pricesLive =
+    connected &&
+    (portfolios.length === 0 || portfolios.some((p) => p.prices_live === true))
+
+  const livePortfolio = useMemo(
+    () =>
+      openPortfolio
+        ? (portfolios.find((p) => p.pair_id === openPortfolio.pair_id) ?? null)
+        : null,
+    [portfolios, openPortfolio]
+  )
+
+  // Keyboard shortcuts — off while a modal is open: the modal owns the
+  // keyboard (Esc mid-trade, Enter on its buttons)
   useKeyboardShortcuts(
     {
       onNavigateDown: () => {
-        setSelectedIndex((prev) =>
-          Math.min(prev + 1, sortedPortfolios.length - 1)
+        if (sortedPortfolios.length === 0) return
+        const next = Math.min(
+          effectiveSelectedIndex + 1,
+          sortedPortfolios.length - 1
         )
+        setHighlightedId(sortedPortfolios[next].pair_id)
       },
       onNavigateUp: () => {
-        setSelectedIndex((prev) => Math.max(prev - 1, 0))
+        if (sortedPortfolios.length === 0) return
+        const next = Math.max(effectiveSelectedIndex - 1, 0)
+        setHighlightedId(sortedPortfolios[next].pair_id)
       },
       onSelect: () => {
-        if (
-          effectiveSelectedIndex >= 0 &&
-          effectiveSelectedIndex < sortedPortfolios.length
-        ) {
-          setSelectedPortfolio(sortedPortfolios[effectiveSelectedIndex])
+        if (effectiveSelectedIndex >= 0) {
+          setOpenPortfolio(sortedPortfolios[effectiveSelectedIndex])
         }
       },
-      onClose: () => {
-        if (selectedPortfolio) {
-          setSelectedPortfolio(null)
-        } else if (showHelp) {
-          setShowHelp(false)
-        }
-      },
+      // Esc in the search box only blurs it (handled in the hook)
+      onClose: () => {},
       onToggleProfitable: () => setProfitableOnly((prev) => !prev),
       onFocusSearch: () => searchInputRef.current?.focus(),
       onRefresh: () => fetchData(),
       onShowHelp: () => setShowHelp(true),
     },
-    { enabled: !showHelp, searchInputRef }
+    { enabled: !showHelp && !openPortfolio, searchInputRef }
   )
 
   // Calculate stats from WebSocket summary (real-time) with REST fallback
@@ -286,7 +297,10 @@ export default function TerminalPage() {
                 <span className="text-2xl font-semibold font-mono text-cyan">
                   {totalCount}
                 </span>
-                <div className="text-xs text-text-muted leading-tight">
+                <div
+                  className="text-xs text-text-muted leading-tight cursor-help"
+                  title="Tier 1 strategies only: the best tier by net return after fees and available liquidity"
+                >
                   <p>strategies</p>
                   <p className="text-text-muted/70">
                     {profitableCount} profitable
@@ -296,7 +310,10 @@ export default function TerminalPage() {
             </div>
 
             {/* Right: Status indicators */}
-            <StatusIndicators connected={connected} connectionStatus={status} />
+            <StatusIndicators
+              connected={pricesLive}
+              connectionStatus={status}
+            />
           </div>
         </header>
 
@@ -380,11 +397,11 @@ export default function TerminalPage() {
             changedIds={changedIds}
             priceChanges={priceChanges}
             pinnedCount={pinnedCount}
-            connected={connected}
+            connected={pricesLive}
             favoriteSet={favoriteSet}
-            onSelect={(index, portfolio) => {
-              setSelectedIndex(index)
-              setSelectedPortfolio(portfolio)
+            onSelect={(_index, portfolio) => {
+              setHighlightedId(portfolio.pair_id)
+              setOpenPortfolio(portfolio)
             }}
             onToggleFavorite={toggleFavorite}
           />
@@ -392,10 +409,12 @@ export default function TerminalPage() {
       </div>
 
       {/* Portfolio Detail Modal */}
-      {selectedPortfolio && (
+      {openPortfolio && (
         <PortfolioModal
-          portfolio={selectedPortfolio}
-          onClose={() => setSelectedPortfolio(null)}
+          key={openPortfolio.pair_id}
+          portfolio={livePortfolio ?? openPortfolio}
+          pricesLive={connected && livePortfolio?.prices_live === true}
+          onClose={() => setOpenPortfolio(null)}
         />
       )}
 

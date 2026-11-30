@@ -5,37 +5,57 @@ Processes new events as they're detected by polling, without running
 the full batch pipeline. Reuses existing step functions with minimal
 new code.
 
-Two cases handled:
-    Case A: New market in existing group
-        - Add markets to group
-        - Re-expand pairs (implications already cached)
-        - Validate new pairs
-        - Rebuild portfolios
+Three cases handled:
+    Case A: Existing group whose market set changed
+        - Save the group's current markets
+        - Expand pairs touching this group (its own implication as target,
+          other groups' implications that name it as cover)
+        - Validate uncached pairs
+        - Merge into portfolios (dropping ones on markets that left the event)
 
-    Case B: New event (creates new group)
+    Case B: New event (no cached implications yet)
         - Build group from event
         - Extract implications (bidirectional - already in single LLM call!)
-        - Expand pairs (two-way)
-        - Validate new pairs
-        - Build portfolios
+        - Expand pairs touching this group
+        - Validate uncached pairs
+        - Merge into portfolios
 
-Key insight: The existing LLM prompt already extracts bidirectional
-implications (implied_by AND implies), and expand_to_pairs() already
-handles two-way expansion. Minimal new code needed.
+    Retired: A tracked event that can no longer form a group (every market
+    gone or without a book)
+        - Mark its group inactive and drop the portfolios on its markets
+          (an interrupted retirement is finished on the next poll)
+
+An event whose markets didn't change is skipped, unless its last processing
+never finished: a pending marker is set before the group is saved and cleared
+after the export, so an interrupted run is redone on the next poll. If
+implication extraction fails nothing is cached, so the poller retries the
+event on its next poll. The same goes for pairs whose validation call
+failed: what did validate is merged, and the event is redone next poll.
+
+`process_new_event_sync` runs one event in a worker thread with its own event
+loop, so SQLite, JSON exports and expansion don't block price streaming on
+the server's loop.
 """
 
+import asyncio
+import json
 import os
 from dataclasses import asdict
 from datetime import datetime, timezone
 
 from loguru import logger
 
+from core.models import close_all_llm_clients
 from core.state import PipelineState, export_live_data, load_state
 from core.steps.expand import expand_to_pairs
 from core.steps.groups import build_group_from_event, extract_markets_from_groups
 from core.steps.implications import extract_implications
 from core.steps.portfolios import merge_and_save_portfolios
-from core.steps.validate import validate_pairs
+from core.steps.validate import (
+    MIN_VIABILITY_SCORE,
+    VALIDATION_PROMPT_VERSION,
+    validate_pairs,
+)
 
 # =============================================================================
 # CONFIGURATION
@@ -56,15 +76,88 @@ if not VALIDATION_LLM_MODEL:
 # =============================================================================
 
 
+def market_ids(group: dict | None) -> set[str]:
+    """Market IDs of a group dict (empty for None)."""
+    return {str(m["id"]) for m in (group or {}).get("markets", [])}
+
+
+PENDING_PREFIX = "incremental_pending:"
+
+
+def pending_key(group_id: str) -> str:
+    """Metadata key set while a group's incremental processing is unfinished.
+
+    Its value lists the markets that left the group and whose portfolios
+    still have to be dropped, so a retry after an interruption drops them too.
+    """
+    return f"{PENDING_PREFIX}{group_id}"
+
+
+def pending_group_ids(state: PipelineState) -> list[str]:
+    """Groups whose incremental processing is unfinished."""
+    return [
+        key.removeprefix(PENDING_PREFIX)
+        for key in state.get_metadata_keys(PENDING_PREFIX)
+    ]
+
+
+def resume_retirements_sync() -> list[dict]:
+    """Finish retirements an earlier run left unfinished (pending marker on an
+    inactive group). Run every poll: once an event closes, discovery (active
+    events only) never returns it, so nothing else would finish them.
+    """
+    state = load_state()
+    done = []
+    try:
+        active = {g["group_id"] for g in state.get_active_groups()}
+        for group_id in pending_group_ids(state):
+            if group_id in active or state.get_group(group_id) is None:
+                continue
+            try:
+                done.append(_retire_group(group_id, state))
+            except Exception as e:  # retried next poll; discovery still runs
+                logger.warning(f"Retiring group {group_id} failed again: {e}")
+        return done
+    finally:
+        state.close()
+
+
+def pending_dropped(state: PipelineState, group_id: str) -> set[str]:
+    """Market IDs an unfinished run still has to drop (old "1" markers: none)."""
+    try:
+        ids = json.loads(state.get_metadata(pending_key(group_id)) or "[]")
+    except json.JSONDecodeError:
+        return set()
+    return {str(i) for i in ids} if isinstance(ids, list) else set()
+
+
+def set_pending(state: PipelineState, group_id: str, dropped: set[str]) -> None:
+    """Mark a group's processing unfinished until its portfolios are exported."""
+    state.set_metadata(pending_key(group_id), json.dumps(sorted(dropped)))
+
+
+def process_new_event_sync(event: dict) -> dict:
+    """Run `process_new_event` to completion on a fresh event loop.
+
+    Meant for `asyncio.to_thread`: the state connection and LLM clients are
+    created and closed inside this thread's loop.
+    """
+
+    async def _run() -> dict:
+        try:
+            return await process_new_event(event)
+        finally:
+            await close_all_llm_clients()
+
+    return asyncio.run(_run())
+
+
 async def process_new_event(
     event: dict,
     state: PipelineState | None = None,
 ) -> dict:
     """
-    Process a single new event incrementally.
-
-    This is the main entry point for incremental processing. It handles
-    both Case A (market in existing group) and Case B (new event/group).
+    Process a single new or changed event incrementally.
 
     Args:
         event: Raw event from Polymarket API (with markets array)
@@ -72,12 +165,13 @@ async def process_new_event(
 
     Returns:
         Dict with processing summary:
-        - case: "A" or "B"
+        - case: "A" (changed markets) or "B" (new group)
         - group_id: The group ID processed
-        - new_pairs: Number of new pairs generated
-        - validated_pairs: Number of pairs that passed validation
-        - portfolios: Number of portfolios created/updated
+        - new_pairs: Number of candidate pairs expanded
+        - validated_pairs: Number of pairs that are valid
+        - portfolios: Number of portfolios after the merge
         - elapsed_seconds: Processing time
+        or {"skipped": True, "reason": ...}
     """
     start_time = datetime.now(timezone.utc)
     own_state = state is None
@@ -89,33 +183,66 @@ async def process_new_event(
         # Step 1: Build group from event
         group = build_group_from_event(event)
         if not group:
-            logger.warning(
-                f"Event {event.get('id')} has insufficient markets, skipping"
-            )
-            return {"skipped": True, "reason": "insufficient_markets"}
+            return _retire_group(str(event.get("id", "")), state)
 
         group_dict = asdict(group)
         group_id = group_dict["group_id"]
 
-        # Step 2: Check if this is a new group or existing
-        existing_group_ids = state.get_processed_group_ids()
-        is_new_group = group_id not in existing_group_ids
+        # Step 2: New (no implications yet) or existing with changed markets?
+        stored = state.get_group(group_id)
+        is_new_group = state.get_implication(group_id) is None
+        is_active = any(g["group_id"] == group_id for g in state.get_active_groups())
+        # Includes markets dropped by an earlier run that was interrupted
+        # after saving the group (the stored group already lacks them)
+        dropped_market_ids = (
+            market_ids(stored) | pending_dropped(state, group_id)
+        ) - market_ids(group_dict)
+        if (
+            not is_new_group
+            and is_active
+            and state.get_metadata(pending_key(group_id)) is None
+            and market_ids(stored) == market_ids(group_dict)
+        ):
+            return {"skipped": True, "reason": "unchanged"}
 
         logger.info(
             f"Processing event {group_id}: "
-            f"{'NEW GROUP (Case B)' if is_new_group else 'EXISTING GROUP (Case A)'}"
+            f"{'NEW GROUP (Case B)' if is_new_group else 'CHANGED MARKETS (Case A)'}"
         )
 
-        # Step 3: Add/update group and markets in state
+        # Step 3: Add/update group and markets in state (marked active). The
+        # marker keeps the shortcut above off until the export below is done.
+        set_pending(state, group_id, dropped_market_ids)
         state.add_groups([group_dict])
         markets = extract_markets_from_groups([group_dict])
         state.add_markets(markets)
 
-        # Step 4: Process based on case
+        # Step 4: Implications for a new group (cached ones are reused)
+        active_groups = state.get_active_groups()
         if is_new_group:
-            result = await _handle_new_group(group_dict, state)
-        else:
-            result = await _handle_existing_group(group_dict, state)
+            logger.info(
+                f"Extracting implications for new group: {group_dict['title'][:50]}..."
+            )
+            # The LLM prompt extracts BOTH directions in one call:
+            # implied_by (other -> this) and implies (this -> other)
+            await extract_implications(
+                new_groups=[group_dict],
+                all_groups=active_groups,
+                state=state,
+                llm_model=IMPLICATIONS_LLM_MODEL,
+            )
+            if state.get_implication(group_id) is None:
+                # Nothing cached: not marked seen, retried on the next poll
+                return {"skipped": True, "reason": "implications_failed"}
+
+        result = await _expand_validate_merge(
+            group_dict, active_groups, state, dropped_market_ids
+        )
+        # Pairs whose validation call failed stay uncached: keep the marker
+        # so the next poll redoes the event instead of calling it unchanged
+        if not result.get("validation_failed"):
+            state.delete_metadata(pending_key(group_id))
+        result["case"] = "B" if is_new_group else "A"
 
         # Add timing
         elapsed = (datetime.now(timezone.utc) - start_time).total_seconds()
@@ -137,169 +264,90 @@ async def process_new_event(
             state.close()
 
 
-# =============================================================================
-# CASE HANDLERS
-# =============================================================================
+def _retire_group(group_id: str, state: PipelineState) -> dict:
+    """An event that can't form a group: drop its active group's portfolios.
 
-
-async def _handle_new_group(
-    group: dict,
-    state: PipelineState,
-) -> dict:
+    Never-tracked (or already inactive) events are just skipped, except an
+    inactive group whose retirement was interrupted (its pending marker is
+    still set): its cleanup is finished.
     """
-    Case B: Process a completely new event/group.
+    active_groups = state.get_active_groups()
+    stored = next((g for g in active_groups if g["group_id"] == group_id), None)
+    if stored is None and state.get_metadata(pending_key(group_id)) is not None:
+        stored = state.get_group(group_id)
+    if stored is None:
+        logger.warning(f"Event {group_id} has insufficient markets, skipping")
+        return {"skipped": True, "reason": "insufficient_markets"}
 
-    Full processing path:
-    1. Extract implications (already bidirectional in single LLM call)
-    2. Expand to pairs (two-way expansion)
-    3. Validate pairs
-    4. Build portfolios
-    5. Export data
-    """
-    group_id = group["group_id"]
-    new_group_ids = {group_id}
-
-    # Get all groups for context
-    all_groups = state.get_all_groups()
-
-    # Step 4a: Extract implications for this new group
-    # NOTE: The LLM prompt already extracts BOTH directions:
-    # - implied_by: what guarantees this group (other -> this)
-    # - implies: what this group guarantees (this -> other)
-    logger.info(f"Extracting implications for new group: {group['title'][:50]}...")
-
-    implications = await extract_implications(
-        new_groups=[group],
-        all_groups=all_groups,
-        state=state,
-        llm_model=IMPLICATIONS_LLM_MODEL,
+    logger.info(f"Event {group_id} can no longer form a group, retiring it")
+    dropped = market_ids(stored) | pending_dropped(state, group_id)
+    set_pending(state, group_id, dropped)
+    active_groups = [g for g in active_groups if g["group_id"] != group_id]
+    state.set_active_groups([g["group_id"] for g in active_groups])
+    portfolios, summary = merge_and_save_portfolios(
+        [], state, dropped_market_ids=dropped
     )
-
-    if not implications:
-        logger.warning("No implications found for new group")
-        return {"case": "B", "new_pairs": 0, "validated_pairs": 0, "portfolios": 0}
-
-    # Step 4b: Expand to market-level pairs
-    # NOTE: expand_to_pairs() already handles two-way expansion:
-    # - Strategy 1: new_target × all_covers
-    # - Strategy 2: all_targets × new_covers
-    candidate_pairs, expand_summary = expand_to_pairs(
-        implications=implications,
-        groups=all_groups,
-        state=state,
-        new_group_ids=new_group_ids,
-    )
-
-    if not candidate_pairs:
-        logger.info("No new candidate pairs to validate")
-        return {"case": "B", "new_pairs": 0, "validated_pairs": 0, "portfolios": 0}
-
-    logger.info(f"Generated {len(candidate_pairs)} candidate pairs for validation")
-
-    # Step 4c: Validate pairs
-    validated_pairs, validate_summary = await validate_pairs(
-        candidate_pairs=candidate_pairs,
-        state=state,
-        llm_model=VALIDATION_LLM_MODEL,
-    )
-
-    # Step 4d: Build portfolios
-    if validated_pairs:
-        # Add the new pairs (they carry live prices) to existing portfolios.
-        # Cached validated pairs have no prices, so rebuilding from them
-        # would drop every portfolio.
-        portfolios, portfolio_summary = merge_and_save_portfolios(
-            validated_pairs, state
-        )
-    else:
-        portfolios = state.get_portfolios()
-        portfolio_summary = {"total_portfolios": len(portfolios)}
-
-    # Step 4e: Export to _live/
-    export_live_data(state, all_groups, portfolios)
-
+    export_live_data(state, active_groups, portfolios)
+    state.delete_metadata(pending_key(group_id))
     return {
-        "case": "B",
-        "new_pairs": len(candidate_pairs),
-        "validated_pairs": len(validated_pairs),
-        "portfolios": portfolio_summary.get("total_portfolios", len(portfolios)),
+        "case": "retired",
+        "group_id": group_id,
+        "portfolios": summary.get("total_portfolios", len(portfolios)),
     }
 
 
-async def _handle_existing_group(
+async def _expand_validate_merge(
     group: dict,
+    active_groups: list[dict],
     state: PipelineState,
+    dropped_market_ids: set[str],
 ) -> dict:
-    """
-    Case A: Process new market(s) added to existing group.
-
-    Lighter processing path (implications already cached):
-    1. Re-expand pairs involving this group
-    2. Validate new pairs only
-    3. Rebuild portfolios
-    4. Export data
-
-    NOTE: We don't re-extract implications because they're cached forever.
-    The existing implications for this group will be reused.
-    """
-    group_id = group["group_id"]
-    new_group_ids = {group_id}
-
-    # Get all groups and implications
-    all_groups = state.get_all_groups()
+    """Expand pairs touching `group`, validate uncached ones, merge, export."""
     implications = state.get_all_implications()
-
-    if not implications:
-        logger.warning("No cached implications found")
-        return {"case": "A", "new_pairs": 0, "validated_pairs": 0, "portfolios": 0}
-
-    # Step: Re-expand pairs involving this group
-    # The two-way expansion will pick up new markets in this group
-    candidate_pairs, expand_summary = expand_to_pairs(
+    candidate_pairs, _ = expand_to_pairs(
         implications=implications,
-        groups=all_groups,
-        state=state,
-        new_group_ids=new_group_ids,
+        groups=active_groups,
+        touched_group_ids={group["group_id"]},
     )
 
-    if not candidate_pairs:
-        logger.info("No new candidate pairs (all already validated)")
-        # Still re-export with updated prices
-        portfolios = state.get_portfolios()
-        export_live_data(state, all_groups, portfolios)
-        return {
-            "case": "A",
-            "new_pairs": 0,
-            "validated_pairs": 0,
-            "portfolios": len(portfolios),
-        }
-
-    logger.info(f"Generated {len(candidate_pairs)} candidate pairs for validation")
-
-    # Validate new pairs
-    validated_pairs, validate_summary = await validate_pairs(
-        candidate_pairs=candidate_pairs,
-        state=state,
-        llm_model=VALIDATION_LLM_MODEL,
-    )
-
-    # Rebuild portfolios
-    if validated_pairs:
-        portfolios, portfolio_summary = merge_and_save_portfolios(
-            validated_pairs, state
+    validated_pairs: list[dict] = []
+    validation_failed = 0
+    if candidate_pairs:
+        logger.info(f"Generated {len(candidate_pairs)} candidate pairs")
+        validated_pairs, validation_summary = await validate_pairs(
+            candidate_pairs=candidate_pairs,
+            state=state,
+            llm_model=VALIDATION_LLM_MODEL,
         )
-    else:
-        portfolios = state.get_portfolios()
-        portfolio_summary = {"total_portfolios": len(portfolios)}
+        validation_failed = validation_summary.get("rejection_reasons", {}).get(
+            "llm_failed", 0
+        )
 
-    # Export
-    export_live_data(state, all_groups, portfolios)
+    # Existing portfolios whose verdict isn't current and valid are dropped
+    # (e.g. after a VALIDATION_PROMPT_VERSION bump, until re-validated).
+    valid_pair_ids = {
+        pair_id
+        for pair_id, v in state.get_validation_verdicts(
+            VALIDATION_PROMPT_VERSION
+        ).items()
+        if v["is_valid"] and (v["viability_score"] or 0) >= MIN_VIABILITY_SCORE
+    }
+    portfolios, portfolio_summary = merge_and_save_portfolios(
+        validated_pairs,
+        state,
+        valid_pair_ids=valid_pair_ids,
+        dropped_market_ids=dropped_market_ids,
+    )
+
+    # Export only active groups (not every group ever seen)
+    export_live_data(state, active_groups, portfolios)
 
     return {
-        "case": "A",
         "new_pairs": len(candidate_pairs),
         "validated_pairs": len(validated_pairs),
         "portfolios": portfolio_summary.get("total_portfolios", len(portfolios)),
+        # Pairs sent to the LLM without a verdict back (retried next poll)
+        "validation_failed": validation_failed,
     }
 
 

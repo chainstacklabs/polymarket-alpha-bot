@@ -41,7 +41,7 @@ Request (`BuyPairRequest`):
 }
 ```
 
-`slippage` is optional (default `10`, range `10`–`50`); it bounds the worst price on the CLOB sell of the unwanted side.
+`slippage` is optional (default `10`, range `10`–`50`); it bounds the worst price on the CLOB sell of the unwanted side. Positions are `YES`/`NO` (case-insensitive) and `amount_per_position` must be > 0 (422 otherwise).
 
 Response (`EstimateResponse`):
 ```json
@@ -56,6 +56,8 @@ Response (`EstimateResponse`):
   "sufficient_balance": true
 }
 ```
+
+`expected_fees` are taker fees on selling the unwanted sides; they come out of the sale proceeds, so `sufficient_balance` only needs `total_cost`.
 
 ---
 
@@ -78,7 +80,9 @@ Same request body as estimate. Response (`BuyPairResponse`):
     "split_tx": "0x...",
     "clob_order_id": "...",
     "clob_filled": true,
-    "error": null
+    "error": null,
+    "pending": false,
+    "order_status": "matched"
   },
   "cover": { "...same shape..." },
   "total_spent": 20.0,
@@ -87,35 +91,6 @@ Same request body as estimate. Response (`BuyPairResponse`):
 }
 ```
 
----
+`pending: true` means the unwanted side's sell was accepted but its fill isn't known yet (a "delayed" order): check Positions shortly; it is not an unfilled sell.
 
-## Manual Position Recording (imports only)
-
-```
-POST /positions
-```
-
-```json
-{
-  "pair_id": "<pair_id>",
-  "entry_amount_per_side": 10.0,
-  "target_market_id": "<id>",
-  "target_position": "YES",
-  "target_token_id": "<token_id>",
-  "target_question": "Will X happen?",
-  "target_entry_price": 0.72,
-  "target_split_tx": "0x...",
-  "target_clob_order_id": null,
-  "target_clob_filled": false,
-  "cover_market_id": "<id>",
-  "cover_position": "NO",
-  "cover_token_id": "<token_id>",
-  "cover_question": "Will Y happen?",
-  "cover_entry_price": 0.31,
-  "cover_split_tx": "0x...",
-  "cover_clob_order_id": null,
-  "cover_clob_filled": false
-}
-```
-
-Response: `{ "position_id": "<uuid>", "success": true }`
+Status codes: `400` a check failed before anything was spent (market closed / inactive / not accepting orders, amount under the market's share minimum, order book too thin for the unwanted side, low pUSD); `409` another buy is still running. Once a split went through the response is `200` and the position is recorded, with any failure in the leg's `error` and `warnings`. If recording itself fails, the response is still `200` with a "couldn't be recorded" warning and the position is missing from Positions: keep the legs' `split_tx`; repeating the buy spends again and doesn't restore the record.

@@ -6,11 +6,12 @@ combinations. Each group has multiple markets (different deadlines), so
 one group relationship becomes N × M market pairs.
 
 Key features:
-- Two-way expansion for incremental processing:
-  - new_target × all_covers
-  - all_targets × new_covers
-- Pure cartesian product expansion (no filtering)
-- Attaches prices, deadlines, and confidence scores
+- Pure cartesian product expansion over the groups passed in (the active
+  ones), returning every pair whether or not it was validated before: the
+  validate step decides from its cache (and prompt version) what needs the LLM
+- Optional restriction to pairs touching given groups (the poller's
+  incremental path for a new event or a changed market set)
+- Attaches buy prices (asks), liquidity, fees, deadlines, confidence scores
 
 Example:
     Groups "Election called by...?" and "Election held by...?"
@@ -28,8 +29,6 @@ import unicodedata
 from typing import Literal
 
 from loguru import logger
-
-from core.state import PipelineState
 
 # =============================================================================
 # CONFIGURATION
@@ -203,8 +202,10 @@ def get_cover_markets(
             "market_slug": m.get("slug", ""),
             "question": m.get("question", ""),
             "resolution_date": m.get("resolution_date"),
-            "price_yes": m.get("price_yes", 0.5),
-            "price_no": m.get("price_no", 0.5),
+            # Buy prices (asks); None when that side has no ask
+            "ask_yes": m.get("ask_yes"),
+            "ask_no": m.get("ask_no"),
+            "liquidity": m.get("liquidity"),
             "bracket_label": m.get("bracket_label"),
             "source_group_id": cover_info["group_id"],
             "source_group_title": cover_info.get("title", ""),
@@ -221,6 +222,56 @@ def get_cover_markets(
                 cm["feeSchedule"] = m["feeSchedule"]
         markets.append(cm)
     return markets
+
+
+def _build_pair(
+    target_group_id: str,
+    target_title: str,
+    target_group_slug: str,
+    target_market: dict,
+    target_position: Literal["YES", "NO"],
+    cm: dict,
+) -> dict:
+    """One candidate pair. Prices are buy prices (asks), None if no ask."""
+    target_price = target_market.get(
+        "ask_yes" if target_position == "YES" else "ask_no"
+    )
+    return {
+        "pair_id": generate_pair_id(
+            target_market["id"], target_position, cm["market_id"], cm["cover_position"]
+        ),
+        "target_group_id": target_group_id,
+        "target_group_title": target_title,
+        "target_group_slug": target_group_slug,
+        "target_market_id": target_market["id"],
+        "target_market_slug": target_market.get("slug", ""),
+        "target_question": target_market.get("question", ""),
+        "target_position": target_position,
+        "target_resolution": target_market.get("resolution_date"),
+        "target_price": target_price,
+        "target_bracket": target_market.get("bracket_label"),
+        "target_liquidity": target_market.get("liquidity"),
+        "cover_group_id": cm["source_group_id"],
+        "cover_group_title": cm["source_group_title"],
+        "cover_group_slug": cm["source_group_slug"],
+        "cover_market_id": cm["market_id"],
+        "cover_market_slug": cm["market_slug"],
+        "cover_question": cm["question"],
+        "cover_position": cm["cover_position"],
+        "cover_resolution": cm["resolution_date"],
+        "cover_price_yes": cm["ask_yes"],
+        "cover_price_no": cm["ask_no"],
+        "cover_bracket": cm["bracket_label"],
+        "cover_liquidity": cm["liquidity"],
+        "cover_probability": cm["probability"],
+        "relationship": cm["relationship"],
+        "relationship_type": cm["relationship_type"],
+        # Fee data for cost estimates
+        "target_feesEnabled": target_market.get("feesEnabled", False),
+        "target_feeSchedule": target_market.get("feeSchedule"),
+        "cover_feesEnabled": cm.get("feesEnabled", False),
+        "cover_feeSchedule": cm.get("feeSchedule"),
+    }
 
 
 def expand_implication_to_pairs(
@@ -265,76 +316,19 @@ def expand_implication_to_pairs(
 
     target_group_slug = target_group.get("slug", "")
 
+    # (target position, covering groups): YES targets are covered by
+    # yes_covered_by, NO targets by no_covered_by. NO expansion is skipped for
+    # mutually exclusive groups, where NO on one bracket doesn't mean NO on
+    # the group outcome (e.g. candidates).
+    sides = [("YES", yes_covering_groups)]
+    if not skip_no_expansion:
+        sides.append(("NO", no_covering_groups))
+
     for target_market in target_group.get("markets", []):
-        target_market_id = target_market["id"]
-        target_market_slug = target_market.get("slug", "")
-        target_question = target_market.get("question", "")
-        target_resolution = target_market.get("resolution_date")
-        target_price_yes = target_market.get("price_yes", 0.5)
-        target_price_no = target_market.get("price_no", 0.5)
         target_bracket = target_market.get("bracket_label")
-        # Fee data (present after enrich_fees step)
-        target_fees_enabled = target_market.get("feesEnabled", False)
-        target_fee_schedule = target_market.get("feeSchedule")
 
-        # Expand YES covers (for target_YES position)
-        for cover_info in yes_covering_groups:
-            cover_markets = get_cover_markets(cover_info, groups_by_id, target_group_id)
-
-            # Filter by bracket alignment
-            if cover_info.get("bracket_alignment") == "match":
-                pre_filter = len(cover_markets)
-                cover_markets = [
-                    cm
-                    for cm in cover_markets
-                    if brackets_match(target_bracket, cm["bracket_label"])
-                ]
-                bracket_filtered += pre_filter - len(cover_markets)
-
-            for cm in cover_markets:
-                pair_id = generate_pair_id(
-                    target_market_id, "YES", cm["market_id"], cm["cover_position"]
-                )
-                pairs.append(
-                    {
-                        "pair_id": pair_id,
-                        "target_group_id": target_group_id,
-                        "target_group_title": target_title,
-                        "target_group_slug": target_group_slug,
-                        "target_market_id": target_market_id,
-                        "target_market_slug": target_market_slug,
-                        "target_question": target_question,
-                        "target_position": "YES",
-                        "target_resolution": target_resolution,
-                        "target_price": target_price_yes,
-                        "target_bracket": target_bracket,
-                        "cover_group_id": cm["source_group_id"],
-                        "cover_group_title": cm["source_group_title"],
-                        "cover_group_slug": cm["source_group_slug"],
-                        "cover_market_id": cm["market_id"],
-                        "cover_market_slug": cm["market_slug"],
-                        "cover_question": cm["question"],
-                        "cover_position": cm["cover_position"],
-                        "cover_resolution": cm["resolution_date"],
-                        "cover_price_yes": cm["price_yes"],
-                        "cover_price_no": cm["price_no"],
-                        "cover_bracket": cm["bracket_label"],
-                        "cover_probability": cm["probability"],
-                        "relationship": cm["relationship"],
-                        "relationship_type": cm["relationship_type"],
-                        # Fee data for cost estimates
-                        "target_feesEnabled": target_fees_enabled,
-                        "target_feeSchedule": target_fee_schedule,
-                        "cover_feesEnabled": cm.get("feesEnabled", False),
-                        "cover_feeSchedule": cm.get("feeSchedule"),
-                    }
-                )
-
-        # Expand NO covers (for target_NO position)
-        # Skip for mutually exclusive groups where NO on one bracket
-        # doesn't mean NO on the group outcome (e.g., candidates)
-        if not skip_no_expansion:
-            for cover_info in no_covering_groups:
+        for target_position, covering_groups in sides:
+            for cover_info in covering_groups:
                 cover_markets = get_cover_markets(
                     cover_info, groups_by_id, target_group_id
                 )
@@ -350,42 +344,15 @@ def expand_implication_to_pairs(
                     bracket_filtered += pre_filter - len(cover_markets)
 
                 for cm in cover_markets:
-                    pair_id = generate_pair_id(
-                        target_market_id, "NO", cm["market_id"], cm["cover_position"]
-                    )
                     pairs.append(
-                        {
-                            "pair_id": pair_id,
-                            "target_group_id": target_group_id,
-                            "target_group_title": target_title,
-                            "target_group_slug": target_group_slug,
-                            "target_market_id": target_market_id,
-                            "target_market_slug": target_market_slug,
-                            "target_question": target_question,
-                            "target_position": "NO",
-                            "target_resolution": target_resolution,
-                            "target_price": target_price_no,
-                            "target_bracket": target_bracket,
-                            "cover_group_id": cm["source_group_id"],
-                            "cover_group_title": cm["source_group_title"],
-                            "cover_group_slug": cm["source_group_slug"],
-                            "cover_market_id": cm["market_id"],
-                            "cover_market_slug": cm["market_slug"],
-                            "cover_question": cm["question"],
-                            "cover_position": cm["cover_position"],
-                            "cover_resolution": cm["resolution_date"],
-                            "cover_price_yes": cm["price_yes"],
-                            "cover_price_no": cm["price_no"],
-                            "cover_bracket": cm["bracket_label"],
-                            "cover_probability": cm["probability"],
-                            "relationship": cm["relationship"],
-                            "relationship_type": cm["relationship_type"],
-                            # Fee data for cost estimates
-                            "target_feesEnabled": target_fees_enabled,
-                            "target_feeSchedule": target_fee_schedule,
-                            "cover_feesEnabled": cm.get("feesEnabled", False),
-                            "cover_feeSchedule": cm.get("feeSchedule"),
-                        }
+                        _build_pair(
+                            target_group_id,
+                            target_title,
+                            target_group_slug,
+                            target_market,
+                            target_position,
+                            cm,
+                        )
                     )
 
     if bracket_filtered:
@@ -398,114 +365,69 @@ def expand_implication_to_pairs(
 
 
 # =============================================================================
-# MAIN EXPANSION (TWO-WAY INCREMENTAL)
+# MAIN EXPANSION
 # =============================================================================
+
+
+def _summarize(pairs: list[dict]) -> dict:
+    yes_pairs = sum(1 for p in pairs if p["target_position"] == "YES")
+    num_groups = len({p["target_group_id"] for p in pairs})
+    return {
+        "total_pairs": len(pairs),
+        "yes_position_pairs": yes_pairs,
+        "no_position_pairs": len(pairs) - yes_pairs,
+        "groups_with_pairs": num_groups,
+        "avg_pairs_per_group": round(len(pairs) / num_groups, 2)
+        if num_groups > 0
+        else 0,
+    }
 
 
 def expand_to_pairs(
     implications: list[dict],
     groups: list[dict],
-    state: PipelineState,
-    new_group_ids: set[str] | None = None,
+    touched_group_ids: set[str],
 ) -> tuple[list[dict], dict]:
     """
-    Expand implications to market-level pairs.
+    Expand only the pairs that involve `touched_group_ids` as target or cover.
 
-    Supports two-way incremental processing:
-    - If new_group_ids is provided, only expands pairs involving new groups
-    - If new_group_ids is None, expands all pairs
+    Used by the poller for a new event or an event whose market set changed:
+    the group's own implication gives pairs where it's the target, and other
+    groups' implications that name it as a cover give pairs where it's the
+    cover (that's how new markets in an existing group are reached).
+
+    Pairs come back whether or not they were validated before; the validate
+    step uses its cache.
 
     Args:
         implications: List of implications with covers
-        groups: List of all groups with markets
-        state: Pipeline state (for checking validated pairs)
-        new_group_ids: Optional set of new group IDs for incremental processing
+        groups: Active groups with markets
+        touched_group_ids: Groups that are new or whose markets changed
 
     Returns:
         Tuple of (candidate_pairs, summary_stats)
     """
     groups_by_id = {g["group_id"]: g for g in groups}
 
-    all_pairs = []
-    new_pairs = []
-    cached_pairs = []
+    pairs = []
+    for impl in implications:
+        covers = impl.get("yes_covered_by", []) + impl.get("no_covered_by", [])
+        if impl["group_id"] not in touched_group_ids and not any(
+            c.get("group_id") in touched_group_ids for c in covers
+        ):
+            continue
+        for p in expand_implication_to_pairs(impl, groups_by_id):
+            if (
+                p["target_group_id"] in touched_group_ids
+                or p["cover_group_id"] in touched_group_ids
+            ):
+                pairs.append(p)
 
-    # Determine which pairs to generate based on new groups
-    if new_group_ids:
-        logger.info(
-            f"Two-way incremental expansion for {len(new_group_ids)} new groups"
-        )
-
-        # Strategy 1: new targets × all covers
-        for impl in implications:
-            if impl["group_id"] in new_group_ids:
-                pairs = expand_implication_to_pairs(impl, groups_by_id)
-                for p in pairs:
-                    if state.is_pair_validated(p["pair_id"]):
-                        cached_pairs.append(p)
-                    else:
-                        new_pairs.append(p)
-                        all_pairs.append(p)
-
-        # Strategy 2: existing targets × new covers
-        for impl in implications:
-            if impl["group_id"] not in new_group_ids:
-                # Check if this target has any covers from new groups
-                yes_covers = impl.get("yes_covered_by", [])
-                no_covers = impl.get("no_covered_by", [])
-
-                has_new_cover = False
-                for cov in yes_covers + no_covers:
-                    if cov["group_id"] in new_group_ids:
-                        has_new_cover = True
-                        break
-
-                if has_new_cover:
-                    pairs = expand_implication_to_pairs(impl, groups_by_id)
-                    for p in pairs:
-                        # Only include pairs where cover is from new group
-                        if p["cover_group_id"] in new_group_ids:
-                            if state.is_pair_validated(p["pair_id"]):
-                                cached_pairs.append(p)
-                            else:
-                                new_pairs.append(p)
-                                all_pairs.append(p)
-    else:
-        # Full expansion
-        logger.info("Full expansion for all groups")
-        for impl in implications:
-            pairs = expand_implication_to_pairs(impl, groups_by_id)
-            for p in pairs:
-                if state.is_pair_validated(p["pair_id"]):
-                    cached_pairs.append(p)
-                else:
-                    new_pairs.append(p)
-                    all_pairs.append(p)
-
-    # Compute stats (compute set once for efficiency and safety)
-    yes_pairs = len([p for p in all_pairs if p["target_position"] == "YES"])
-    no_pairs = len([p for p in all_pairs if p["target_position"] == "NO"])
-    unique_groups = set(p["target_group_id"] for p in all_pairs)
-    num_groups = len(unique_groups)
-
-    summary = {
-        "total_pairs": len(all_pairs),
-        "new_pairs": len(new_pairs),
-        "cached_pairs": len(cached_pairs),
-        "yes_position_pairs": yes_pairs,
-        "no_position_pairs": no_pairs,
-        "groups_with_pairs": num_groups,
-        "avg_pairs_per_group": round(len(all_pairs) / num_groups, 2)
-        if num_groups > 0
-        else 0,
-    }
-
+    summary = _summarize(pairs)
     logger.info(
-        f"Expanded to {len(all_pairs)} pairs "
-        f"({len(new_pairs)} new, {len(cached_pairs)} cached)"
+        f"Expanded to {len(pairs)} pairs touching {len(touched_group_ids)} group(s)"
     )
-
-    return new_pairs, summary
+    return pairs, summary
 
 
 def expand_all_to_pairs(
@@ -513,13 +435,17 @@ def expand_all_to_pairs(
     groups: list[dict],
 ) -> tuple[list[dict], dict]:
     """
-    Simple full expansion without caching check.
+    Expand every implication over `groups` (pass the active groups only).
 
-    Used for initial run or when cache is not needed.
+    Every pipeline run uses this, full or incremental: expansion is cheap, and
+    returning every pair lets validation re-check stale verdicts, retry pairs
+    whose validation failed, and reach new markets in existing groups.
+    Implications whose target or cover group isn't in `groups` (closed
+    events) produce nothing.
 
     Args:
         implications: List of implications with covers
-        groups: List of all groups with markets
+        groups: Active groups with markets
 
     Returns:
         Tuple of (candidate_pairs, summary_stats)
@@ -532,22 +458,7 @@ def expand_all_to_pairs(
         pairs = expand_implication_to_pairs(impl, groups_by_id)
         all_pairs.extend(pairs)
 
-    # Compute stats (compute set once for efficiency and safety)
-    yes_pairs = len([p for p in all_pairs if p["target_position"] == "YES"])
-    no_pairs = len([p for p in all_pairs if p["target_position"] == "NO"])
-    unique_groups = set(p["target_group_id"] for p in all_pairs)
-    num_groups = len(unique_groups)
-
-    summary = {
-        "total_pairs": len(all_pairs),
-        "yes_position_pairs": yes_pairs,
-        "no_position_pairs": no_pairs,
-        "groups_with_pairs": num_groups,
-        "avg_pairs_per_group": round(len(all_pairs) / num_groups, 2)
-        if num_groups > 0
-        else 0,
-    }
-
+    summary = _summarize(all_pairs)
     logger.info(f"Expanded to {len(all_pairs)} pairs")
 
     return all_pairs, summary

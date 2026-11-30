@@ -3,6 +3,16 @@ Price aggregation service for real-time Polymarket prices.
 
 Coordinates token resolution, WebSocket connection, and price aggregation.
 Provides backwards-compatible interface with the old PriceCacheService.
+
+Per market it keeps:
+    yes / no            midpoints of each token's best bid/ask (display and
+                        position valuation, unchanged)
+    yes_ask / no_ask    what one share costs to buy: the token's best ask, or
+                        1 - the other token's best bid (the CLOB mirrors them)
+    yes_bid / no_bid    best bids, mirrored the same way
+    updated_at          last book/price update for the market
+    stale               (computed on read) no update for PRICE_STALE_SECONDS,
+                        or its connection dropped and no snapshot came back yet
 """
 
 import asyncio
@@ -21,8 +31,44 @@ from server.token_resolver import token_resolver
 
 SUBSCRIPTION_REFRESH_INTERVAL = 5  # Check for portfolio changes every 5s
 CALLBACK_BATCH_INTERVAL = 0.1  # Batch callbacks every 100ms
-STALE_THRESHOLD_SECONDS = 30
+STALE_THRESHOLD_SECONDS = 30  # Whole feed: no update anywhere for this long
+# One market: a quiet book can go minutes without a change, so this is long;
+# a dropped connection marks its markets stale at once instead.
+PRICE_STALE_SECONDS = 15 * 60
 PRICE_QUEUE_MAX_SIZE = 10000  # Prevent memory exhaustion under high load
+
+
+def _book_price(value: object) -> float | None:
+    """A book price strictly between 0 and 1, else None."""
+    if value is None:
+        return None
+    try:
+        price = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return price if 0.0 < price < 1.0 else None
+
+
+def _mirror(price: float | None) -> float | None:
+    return round(1.0 - price, 4) if price is not None else None
+
+
+def market_quotes(yes_data: dict, no_data: dict) -> dict:
+    """Bid/ask per side from the two tokens' books.
+
+    A side's ask is its own token's best ask, else 1 - the other token's best
+    bid (buying NO at p fills against a YES bid at 1 - p). Same for bids.
+    """
+    yes_bid = _book_price(yes_data.get("bid"))
+    yes_ask = _book_price(yes_data.get("ask"))
+    no_bid = _book_price(no_data.get("bid"))
+    no_ask = _book_price(no_data.get("ask"))
+    return {
+        "yes_bid": yes_bid if yes_bid is not None else _mirror(no_ask),
+        "yes_ask": yes_ask if yes_ask is not None else _mirror(no_bid),
+        "no_bid": no_bid if no_bid is not None else _mirror(yes_ask),
+        "no_ask": no_ask if no_ask is not None else _mirror(yes_bid),
+    }
 
 
 # =============================================================================
@@ -85,6 +131,7 @@ class PriceAggregationService:
         self._ws_client: ClobWebSocketClient | None = None
 
         # Tasks
+        self._startup_task: asyncio.Task | None = None
         self._event_loop_task: asyncio.Task | None = None
         self._refresh_task: asyncio.Task | None = None
         self._callback_task: asyncio.Task | None = None
@@ -101,15 +148,26 @@ class PriceAggregationService:
     # =========================================================================
 
     async def start(self) -> None:
-        """Start the price aggregation service."""
+        """Start the price aggregation service.
+
+        Returns at once: resolving tokens (Gamma requests) and connecting run
+        in the background, so the API serves requests during the warm-up.
+        """
         if self._running:
             return
 
         logger.info("Starting PriceAggregationService")
         self._running = True
+        self._startup_task = asyncio.create_task(self._warm_up())
 
-        # Start token resolver
-        await token_resolver.start()
+    async def _warm_up(self) -> None:
+        """Resolve tokens, connect, and start the processing loops."""
+        # Start token resolver (on failure the refresh loop retries: an
+        # empty token map always asks for a refresh)
+        try:
+            await token_resolver.start()
+        except Exception as e:
+            logger.error(f"Token resolution failed at startup: {e}")
         token_ids = token_resolver.get_token_ids()
 
         if not token_ids:
@@ -135,7 +193,12 @@ class PriceAggregationService:
         self._running = False
 
         # Cancel tasks
-        for task in [self._event_loop_task, self._refresh_task, self._callback_task]:
+        for task in [
+            self._startup_task,
+            self._event_loop_task,
+            self._refresh_task,
+            self._callback_task,
+        ]:
             if task and not task.done():
                 task.cancel()
                 try:
@@ -193,9 +256,22 @@ class PriceAggregationService:
         """
         Get market-level prices.
 
-        Returns: {market_id: {yes, no, event_id, question}}
+        Returns: {market_id: {yes, no, yes_ask, no_ask, yes_bid, no_bid,
+                  event_id, question, updated_at, stale}}
         """
-        return self._market_prices.copy()
+        return {
+            market_id: self._with_staleness(data)
+            for market_id, data in self._market_prices.items()
+        }
+
+    def _with_staleness(self, data: dict) -> dict:
+        updated = data.get("updated_at")
+        stale = (
+            updated is None
+            or (datetime.now(timezone.utc) - updated).total_seconds()
+            > PRICE_STALE_SECONDS
+        )
+        return {**data, "stale": stale}
 
     def register_callback(self, callback) -> None:
         """
@@ -237,8 +313,13 @@ class PriceAggregationService:
                     self._market_prices[market_id] = {
                         "yes": None,
                         "no": None,
+                        "yes_bid": None,
+                        "yes_ask": None,
+                        "no_bid": None,
+                        "no_ask": None,
                         "event_id": meta.get("event_id", market_id),
                         "question": meta.get("question", ""),
+                        "updated_at": None,
                     }
 
     async def _price_event_loop(self) -> None:
@@ -260,6 +341,13 @@ class PriceAggregationService:
 
     async def _process_price_event(self, event: dict) -> None:
         """Process a single price event and update caches."""
+        if event.get("type") == "disconnected":
+            markets = self._mark_disconnected(event.get("token_ids", []))
+            # Queue them so the next batch tells clients they went stale
+            async with self._callback_lock:
+                self._changed_markets.update(markets)
+            return
+
         token_id = event.get("token_id")
         if not token_id:
             return
@@ -285,8 +373,24 @@ class PriceAggregationService:
 
         self._last_update = datetime.now(timezone.utc)
 
+    def _mark_disconnected(self, token_ids: list[str]) -> set[str]:
+        """A connection dropped: its prices are stale until fresh snapshots.
+
+        Returns the affected market IDs.
+        """
+        markets = set()
+        for token_id in token_ids:
+            if token_id in self._token_prices:
+                self._token_prices[token_id]["timestamp"] = None
+            if meta := token_resolver.get_token_metadata(token_id):
+                markets.add(meta["market_id"])
+        for market_id in markets:
+            if market_id in self._market_prices:
+                self._market_prices[market_id]["updated_at"] = None
+        return markets
+
     def _aggregate_market_price(self, market_id: str) -> None:
-        """Aggregate token prices into market YES/NO prices."""
+        """Aggregate token prices into market YES/NO prices and quotes."""
         tokens = token_resolver.get_tokens_for_market(market_id)
         if len(tokens) < 2:
             return
@@ -312,19 +416,41 @@ class PriceAggregationService:
         yes_price = calculate_price(yes_data)
         no_price = calculate_price(no_data)
 
+        # Freshest update among the two tokens (None after a disconnect until
+        # a new snapshot arrives)
+        stamps = [
+            t for t in (yes_data.get("timestamp"), no_data.get("timestamp")) if t
+        ]
+
         # Get metadata
         meta = token_resolver.get_token_metadata(yes_token) or {}
 
         # Get existing data to preserve non-None values
         existing = self._market_prices.get(market_id, {})
 
-        # Update market cache (preserve existing prices if new is None)
+        # Update market cache (preserve existing prices if new is None).
+        # Quotes come only from books not dropped by a disconnect: a fresh NO
+        # bid then gives the YES ask instead of YES's pre-disconnect ask.
         self._market_prices[market_id] = {
             "yes": yes_price if yes_price is not None else existing.get("yes"),
             "no": no_price if no_price is not None else existing.get("no"),
+            **market_quotes(
+                yes_data if yes_data.get("timestamp") else {},
+                no_data if no_data.get("timestamp") else {},
+            ),
             "event_id": meta.get("event_id", market_id),
             "question": meta.get("question", ""),
+            "updated_at": max(stamps) if stamps else None,
         }
+
+    def _prune_unsubscribed(self) -> None:
+        """Forget prices of markets no longer subscribed: they'd never update."""
+        known = token_resolver.get_all_market_tokens()
+        for market_id in [m for m in self._market_prices if m not in known]:
+            del self._market_prices[market_id]
+        tokens = {t for pair in known.values() for t in pair}
+        for token_id in [t for t in self._token_prices if t not in tokens]:
+            del self._token_prices[token_id]
 
     # =========================================================================
     # INTERNAL: CALLBACK BATCHING
@@ -345,7 +471,7 @@ class PriceAggregationService:
 
                 # Build update dict with only changed markets
                 market_updates = {
-                    market_id: self._market_prices[market_id]
+                    market_id: self._with_staleness(self._market_prices[market_id])
                     for market_id in changed
                     if market_id in self._market_prices
                 }
@@ -380,7 +506,8 @@ class PriceAggregationService:
                     logger.info("Portfolio changes detected, refreshing subscription")
                     await token_resolver.refresh()
 
-                    # Initialize new markets in cache
+                    # Drop markets no longer tracked, add new ones
+                    self._prune_unsubscribed()
                     self._initialize_market_cache()
 
                     # Resubscribe with new tokens
@@ -407,13 +534,13 @@ class PriceAggregationService:
         event_prices: dict[str, PriceData] = {}
         events_to_markets: dict[str, list[tuple[str, float, str]]] = {}
 
-        # Group markets by event
+        # Group markets by event (markets without a price yet are left out)
         for market_id, market_data in self._market_prices.items():
             event_id = market_data.get("event_id")
-            if not event_id:
+            yes_price = market_data.get("yes")
+            if not event_id or yes_price is None:
                 continue
 
-            yes_price = market_data.get("yes", 0.5)
             question = market_data.get("question", "")
 
             if event_id not in events_to_markets:

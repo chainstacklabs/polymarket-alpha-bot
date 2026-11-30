@@ -8,7 +8,9 @@ correlations and "likely" relationships are rejected.
 Key features:
 - STRICT: Only necessary implications (0.98 probability)
 - Contrapositive logic: "other → target" means "NOT target → NOT other"
-- SQLite caching: Never recompute implications for existing groups
+- SQLite caching: a parsed LLM reply is cached forever; a failed call
+  (timeout, HTTP error, empty or unparseable reply) is not cached, so the
+  group is retried on the next run
 
 Example:
     "If Ukraine holds an election → Ukraine must have called one"
@@ -21,11 +23,11 @@ How it works:
 """
 
 import asyncio
-from typing import Callable
+from typing import Callable, TypeGuard
 
 from loguru import logger
 
-from core.models import LLMAuthError, LLMEmptyReply, get_llm_client
+from core.models import LLM_TIMEOUT, LLMAuthError, LLMEmptyReply, get_llm_client
 from core.state import PipelineState
 from core.utils import extract_json_from_response
 
@@ -210,6 +212,25 @@ def match_title_to_group(
 # =============================================================================
 
 
+def is_implication_reply(reply: object) -> TypeGuard[dict]:
+    """A complete reply: both relationship lists, each a list of objects
+    naming a group (an empty title would substring-match any group).
+
+    Anything else (an error object, a missing or malformed list) is not
+    cached, so the group is retried; two empty lists are a real answer.
+    """
+    return isinstance(reply, dict) and all(
+        isinstance(reply.get(key), list)
+        and all(
+            isinstance(item, dict)
+            and isinstance(item.get("group_title"), str)
+            and item["group_title"].strip()
+            for item in reply[key]
+        )
+        for key in ("implied_by", "implies")
+    )
+
+
 def derive_covers(
     llm_result: dict,
     target_group: dict,
@@ -352,54 +373,38 @@ async def extract_implications(
             target_title=target_group["title"],
         )
 
-        # Call LLM
+        # Call LLM. Only a parsed reply is cached: a failure leaves the group
+        # uncached so the next run retries it (an empty result would hide its
+        # implications forever).
         try:
             response = await llm.complete(
                 [{"role": "user", "content": prompt}],
                 temperature=0.1,
             )
-
-            llm_result = extract_json_from_response(str(response))
-
-            if not llm_result:
-                logger.warning("  Failed to parse LLM response")
-                # Store empty result to avoid reprocessing
-                impl = {
-                    "group_id": target_group["group_id"],
-                    "title": target_group["title"],
-                    "yes_covered_by": [],
-                    "no_covered_by": [],
-                }
-            else:
-                # Derive covers from raw implications
-                impl = derive_covers(
-                    llm_result,
-                    target_group,
-                    groups_by_title,
-                    groups_by_title_lower,
-                )
-
-                logger.info(
-                    f"  Found: {len(impl['yes_covered_by'])} YES, "
-                    f"{len(impl['no_covered_by'])} NO covers"
-                )
-
-            new_implications.append(impl)
-
         except LLMAuthError:
             # Credentials failure — abort the whole run so the user sees it
             # instead of getting an empty "0 opportunities" result.
             raise
         except Exception as e:
-            logger.error(f"  Error extracting implications: {e}")
-            # Store empty result
-            impl = {
-                "group_id": target_group["group_id"],
-                "title": target_group["title"],
-                "yes_covered_by": [],
-                "no_covered_by": [],
-            }
-            new_implications.append(impl)
+            logger.error(f"  Error extracting implications (not cached): {e}")
+            continue
+
+        llm_result = extract_json_from_response(str(response))
+        if not is_implication_reply(llm_result):
+            logger.warning("  Failed to parse LLM response (not cached)")
+            continue
+
+        impl = derive_covers(
+            llm_result,
+            target_group,
+            groups_by_title,
+            groups_by_title_lower,
+        )
+        logger.info(
+            f"  Found: {len(impl['yes_covered_by'])} YES, "
+            f"{len(impl['no_covered_by'])} NO covers"
+        )
+        new_implications.append(impl)
 
     # Save new implications to cache
     if new_implications:
@@ -468,7 +473,8 @@ async def extract_implications_batch(
     completed_count = 0
     total_count = len(groups_to_process)
 
-    async def process_group(target_group: dict, idx: int) -> dict:
+    async def process_group(target_group: dict, idx: int) -> dict | None:
+        """Implication for one group, or None if the LLM call failed."""
         nonlocal completed_count
         async with semaphore:
             prompt = IMPLICATION_PROMPT.format(
@@ -478,7 +484,9 @@ async def extract_implications_batch(
 
             result = None
             max_retries = 3
-            timeout_seconds = 90  # Hard timeout per attempt
+            # Hard timeout per attempt, above the HTTP timeout so a slow but
+            # live reply is not cut off.
+            timeout_seconds = LLM_TIMEOUT + 30
 
             for attempt in range(max_retries):
                 try:
@@ -491,22 +499,20 @@ async def extract_implications_batch(
                     )
 
                     llm_result = extract_json_from_response(str(response))
-
-                    if not llm_result:
-                        result = {
-                            "group_id": target_group["group_id"],
-                            "title": target_group["title"],
-                            "yes_covered_by": [],
-                            "no_covered_by": [],
-                        }
-                    else:
+                    if is_implication_reply(llm_result):
                         result = derive_covers(
                             llm_result,
                             target_group,
                             groups_by_title,
                             groups_by_title_lower,
                         )
-                    break  # Success, exit retry loop
+                    else:
+                        # Same prompt would likely fail the same way; leave
+                        # it for the next run instead of paying for retries.
+                        logger.warning(
+                            f"Unparseable reply for {target_group['title'][:40]}"
+                        )
+                    break
 
                 except asyncio.TimeoutError:
                     logger.warning(
@@ -534,15 +540,12 @@ async def extract_implications_batch(
                         continue
                     break
 
-            # If all retries failed, return empty result
             if result is None:
-                logger.error(f"All retries failed for {target_group['title'][:40]}")
-                result = {
-                    "group_id": target_group["group_id"],
-                    "title": target_group["title"],
-                    "yes_covered_by": [],
-                    "no_covered_by": [],
-                }
+                # Not cached: the group stays "new" and is retried next run.
+                logger.error(
+                    f"No implications for {target_group['title'][:40]} "
+                    "(not cached, retried next run)"
+                )
 
             # Update progress after completion
             completed_count += 1
@@ -558,9 +561,13 @@ async def extract_implications_batch(
     all_new_implications = []
     save_buffer = []
     save_interval = 10  # Save to cache every N completions
+    failed = 0
 
     for coro in asyncio.as_completed(tasks):
         result = await coro
+        if result is None:
+            failed += 1
+            continue
         all_new_implications.append(result)
         save_buffer.append(result)
 
@@ -573,6 +580,9 @@ async def extract_implications_batch(
     if save_buffer:
         state.add_implications(save_buffer, model_name)
 
-    logger.info(f"Processed {len(all_new_implications)} new implications")
+    logger.info(
+        f"Processed {len(all_new_implications)} new implications"
+        + (f", {failed} failed (retried next run)" if failed else "")
+    )
 
     return state.get_all_implications()

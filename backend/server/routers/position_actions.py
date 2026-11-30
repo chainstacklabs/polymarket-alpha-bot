@@ -1,5 +1,12 @@
-"""Position action endpoints - sell, merge, retry, exit, redeem operations."""
+"""Position action endpoints - sell, merge, retry, exit, redeem operations.
 
+One action at a time per position: a second one while the first runs gets
+409. Actions on different positions queue for the wallet lock, so two
+relayer batches of one deposit wallet never overlap.
+"""
+
+import asyncio
+from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException
@@ -9,6 +16,7 @@ from loguru import logger
 from server.routers.wallet import get_wallet_manager
 from server.routers.positions import get_storage, get_service
 from core.positions.manager import PositionManager
+from core.trading.locks import position_lock, wallet_lock
 
 
 router = APIRouter()
@@ -26,6 +34,23 @@ def get_manager() -> PositionManager:
         service = get_service()
         _manager = PositionManager(wallet, storage, service)
     return _manager
+
+
+@asynccontextmanager
+async def _exclusive(position_id: str):
+    """Run an action alone on its position (409 if one is running), after
+    the wallet's other on-chain writes."""
+    lock = position_lock(position_id)
+    if lock.locked():
+        raise HTTPException(
+            status_code=409,
+            detail="Another action is running on this position; try again when it finishes",
+        )
+    async with lock, wallet_lock():
+        # Sells that settled after they were reported pending: book them
+        # first, so the action sees this position's real shares.
+        await asyncio.to_thread(get_manager().reconcile_pending_sells, position_id)
+        yield
 
 
 # =============================================================================
@@ -51,6 +76,10 @@ class SellTokenResponse(BaseModel):
     filled: bool
     recovered_value: float
     error: Optional[str] = None
+    # Accepted by the exchange but the fill isn't known yet (a "delayed"
+    # order): not the same as unfilled.
+    pending: bool = False
+    order_status: Optional[str] = None
 
 
 class MergeTokensRequest(BaseModel):
@@ -99,6 +128,7 @@ class SideExitResponse(BaseModel):
     sold_unwanted: float = 0.0
     recovered: float = 0.0
     error: Optional[str] = None
+    pending: bool = False  # a sell is still open on the exchange
 
 
 class ExitResponse(BaseModel):
@@ -132,6 +162,11 @@ async def sell_position_tokens(position_id: str, req: SellTokenRequest):
     if not manager.wallet.is_unlocked:
         raise HTTPException(status_code=401, detail="Unlock wallet first")
 
+    async with _exclusive(position_id):
+        return await _sell(manager, storage, position_id, req)
+
+
+async def _sell(manager, storage, position_id: str, req: SellTokenRequest):
     # Mark as selling (persists across page refresh)
     storage.update_selling_status(position_id, req.side, True)
 
@@ -154,6 +189,8 @@ async def sell_position_tokens(position_id: str, req: SellTokenRequest):
             filled=result.filled,
             recovered_value=result.recovered_value,
             error=result.error,
+            pending=result.pending,
+            order_status=result.order_status,
         )
     except HTTPException:
         raise
@@ -172,11 +209,11 @@ async def sell_position_tokens(position_id: str, req: SellTokenRequest):
 @router.post("/{position_id}/merge", response_model=MergeTokensResponse)
 async def merge_position_tokens(position_id: str, req: MergeTokensRequest):
     """
-    Merge YES+NO tokens back to USDC for a position side.
+    Merge YES+NO tokens back to pUSD for a position side.
 
     Requires holding both YES and NO tokens. The mergeable amount is
     the minimum of the two balances. This is an on-chain operation
-    that burns outcome tokens and returns USDC.e collateral.
+    (gasless relayer batch) that burns outcome tokens and returns pUSD.
     """
     manager = get_manager()
 
@@ -184,10 +221,11 @@ async def merge_position_tokens(position_id: str, req: MergeTokensRequest):
         raise HTTPException(status_code=401, detail="Unlock wallet first")
 
     try:
-        result = await manager.merge_position_tokens(
-            position_id=position_id,
-            side=req.side,
-        )
+        async with _exclusive(position_id):
+            result = await manager.merge_position_tokens(
+                position_id=position_id,
+                side=req.side,
+            )
 
         if not result.success and result.error == "Position not found":
             raise HTTPException(status_code=404, detail="Position not found")
@@ -232,7 +270,8 @@ async def redeem_position(position_id: str):
         raise HTTPException(status_code=401, detail="Unlock wallet first")
 
     try:
-        result = await manager.redeem_position(position_id)
+        async with _exclusive(position_id):
+            result = await manager.redeem_position(position_id)
         if not result.success and result.error == "Position not found":
             raise HTTPException(status_code=404, detail="Position not found")
         return RedeemResponse(
@@ -266,7 +305,10 @@ async def retry_pending_sells(
         raise HTTPException(status_code=401, detail="Unlock wallet first")
 
     try:
-        result = await manager.retry_pending_sells(position_id, slippage=req.slippage)
+        async with _exclusive(position_id):
+            result = await manager.retry_pending_sells(
+                position_id, slippage=req.slippage
+            )
 
         if result.get("message") == "Position not found":
             raise HTTPException(status_code=404, detail="Position not found")
@@ -285,6 +327,8 @@ async def retry_pending_sells(
                 filled=tr["filled"],
                 recovered_value=tr["recovered_value"],
                 error=tr["error"],
+                pending=tr.get("pending", False),
+                order_status=tr.get("order_status"),
             )
 
         if result.get("cover_result"):
@@ -297,6 +341,8 @@ async def retry_pending_sells(
                 filled=cr["filled"],
                 recovered_value=cr["recovered_value"],
                 error=cr["error"],
+                pending=cr.get("pending", False),
+                order_status=cr.get("order_status"),
             )
 
         return RetryPendingResponse(
@@ -317,7 +363,7 @@ async def retry_pending_sells(
 @router.post("/{position_id}/exit", response_model=ExitResponse)
 async def exit_position(position_id: str, req: ExitRequest = ExitRequest()):
     """
-    Exit entire position: merge YES+NO tokens to USDC.e where possible,
+    Exit entire position: merge YES+NO tokens back to pUSD where possible,
     sell excess via CLOB as fallback.
 
     Per side: merge min(wanted, unwanted) on-chain, then sell any remaining
@@ -330,7 +376,8 @@ async def exit_position(position_id: str, req: ExitRequest = ExitRequest()):
         raise HTTPException(status_code=401, detail="Unlock wallet first")
 
     try:
-        result = await manager.exit_position(position_id, slippage=req.slippage)
+        async with _exclusive(position_id):
+            result = await manager.exit_position(position_id, slippage=req.slippage)
 
         if result.message == "Position not found":
             raise HTTPException(status_code=404, detail="Position not found")
@@ -346,6 +393,7 @@ async def exit_position(position_id: str, req: ExitRequest = ExitRequest()):
                 sold_unwanted=result.target.sold_unwanted,
                 recovered=result.target.recovered,
                 error=result.target.error,
+                pending=result.target.pending,
             ),
             cover=SideExitResponse(
                 merged=result.cover.merged,
@@ -354,6 +402,7 @@ async def exit_position(position_id: str, req: ExitRequest = ExitRequest()):
                 sold_unwanted=result.cover.sold_unwanted,
                 recovered=result.cover.recovered,
                 error=result.cover.error,
+                pending=result.cover.pending,
             ),
             total_recovered=result.total_recovered,
             message=result.message,

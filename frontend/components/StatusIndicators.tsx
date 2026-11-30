@@ -6,12 +6,13 @@ import { PipelineDropdown } from '@/components/terminal/PipelineDropdown'
 import { OrderSettings } from '@/components/OrderSettings'
 import { getApiBaseUrl } from '@/config/api-config'
 import { formatTime } from '@/utils/format-time'
+import type { ConnectionStatus } from '@/hooks/usePortfolioPrices'
 
 interface StatusIndicatorsProps {
   /** WebSocket connection state (true = connected) */
   connected?: boolean
   /** WebSocket connection status for display text */
-  connectionStatus?: 'connecting' | 'connected' | 'disconnected' | 'error'
+  connectionStatus?: ConnectionStatus
 }
 
 export function StatusIndicators({
@@ -45,7 +46,16 @@ export function StatusIndicators({
       ? 'Connecting...'
       : connected
         ? 'Live prices'
-        : 'Offline'
+        : connectionStatus === 'disconnected'
+          ? 'Reconnecting — prices may be stale'
+          : 'Prices offline — stale'
+  const dotClass = connected
+    ? 'bg-emerald animate-pulse'
+    : connectionStatus === 'error'
+      ? 'bg-rose'
+      : connectionStatus === 'disconnected'
+        ? 'bg-amber'
+        : 'bg-text-muted'
 
   return (
     <div className="flex items-center gap-3">
@@ -61,12 +71,12 @@ export function StatusIndicators({
       {/* Connection status */}
       {showConnection && (
         <div className="flex items-center gap-1.5">
+          <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
           <span
-            className={`w-1.5 h-1.5 rounded-full ${
-              connected ? 'bg-emerald animate-pulse' : 'bg-text-muted'
-            }`}
-          />
-          <span className="text-xs text-text-muted">{connectionText}</span>
+            className={`text-xs ${connectionStatus === 'error' ? 'text-rose' : 'text-text-muted'}`}
+          >
+            {connectionText}
+          </span>
         </div>
       )}
 

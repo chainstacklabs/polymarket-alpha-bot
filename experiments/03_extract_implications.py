@@ -23,7 +23,12 @@ HOW IT WORKS (mirrors backend/core/steps/implications.py)
          YES on OTHER covers a NO position on TARGET.
     4. derive_covers() matches titles back to groups and gives each cover
        probability 0.98 ("necessary") plus its bracket_alignment.
-    Production caches results in SQLite; this script processes every group.
+    Production caches parsed replies in SQLite; this script processes every
+    group. A failed call (timeout, HTTP error, empty, unparseable or
+    incomplete reply) is not cached in production (the group is retried next
+    run), so here it is
+    left out of implications.json and counted as "failed" in the summary.
+    Output is sorted by group_id, like state.get_all_implications().
 
 INPUT
     data/02_build_groups/<run>/groups.json  (latest run, or --run <run>)
@@ -52,9 +57,13 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TypeGuard
 
 import httpx
 from dotenv import load_dotenv
+
+# Before the settings below read the environment (existing variables win)
+load_dotenv(Path(__file__).parent.parent / ".env")
 
 # =============================================================================
 # CONFIGURATION
@@ -65,11 +74,13 @@ INPUT_DIR = DATA_DIR / "02_build_groups"
 OUTPUT_DIR = DATA_DIR / "03_extract_implications"
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-LLM_TIMEOUT = 60.0  # httpx timeout per request
-LLM_MAX_RETRIES = 3  # retries inside one request (429 / network errors)
+# httpx timeout per request; reasoning models can think for minutes
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT_SECONDS", "180"))
+LLM_MAX_RETRIES = 3  # retries inside one request (429/502/503/504 / network)
+RETRY_STATUS = (429, 502, 503, 504)
 MAX_CONCURRENT = 8  # runner.py passes max_concurrent=8
 ATTEMPTS = 3  # outer attempts per group
-ATTEMPT_TIMEOUT = 90  # hard timeout per attempt, seconds
+ATTEMPT_TIMEOUT = LLM_TIMEOUT + 30  # hard timeout per attempt, above the HTTP one
 
 # Probability for necessary relationships
 NECESSARY_PROBABILITY = 0.98
@@ -265,8 +276,8 @@ async def complete(client: httpx.AsyncClient, model: str, prompt: str) -> str:
             raise LLMEmptyReply(f"LLM {model} returned no text ({reason})")
         except httpx.HTTPStatusError as e:
             code = e.response.status_code
-            if code == 429:
-                await asyncio.sleep(2**attempt)
+            if code in RETRY_STATUS and attempt < LLM_MAX_RETRIES - 1:
+                await asyncio.sleep(2 ** (attempt + 1))
                 continue
             if code in (401, 403):
                 raise LLMAuthError(
@@ -275,30 +286,41 @@ async def complete(client: httpx.AsyncClient, model: str, prompt: str) -> str:
             raise
         except httpx.RequestError:
             if attempt < LLM_MAX_RETRIES - 1:
-                await asyncio.sleep(1)
+                await asyncio.sleep(2 ** (attempt + 1))
                 continue
             raise
     raise RuntimeError(f"Failed after {LLM_MAX_RETRIES} attempts")
 
 
+# A markdown code fence: ``` optionally followed by a language tag (json,
+# JSON, ...), the body, then the closing ``` (missing when the reply was cut).
+_FENCE = re.compile(r"```[ \t]*[A-Za-z]*[ \t]*\r?\n?(.*?)(?:```|\Z)", re.DOTALL)
+
+
 def extract_json_from_response(text: str) -> dict | None:
-    """Parse JSON from an LLM reply (```json fences, raw JSON, or JSON inside text)."""
+    """Parse a JSON object from an LLM reply: inside any code fence (any or no
+    language tag, closed or not), raw, or embedded in text. Non-dicts → None."""
     text = text.strip()
-    if "```json" in text:
-        text = text.split("```json")[1]
-    if "```" in text:
-        text = text.split("```")[0]
-    text = text.strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
-    match = re.search(r"\{[\s\S]*\}", text)
-    if match:
+    candidates = []
+    fence = _FENCE.search(text)
+    if fence:
+        candidates.append(fence.group(1).strip())
+    candidates.append(text)
+    for candidate in candidates:
         try:
-            return json.loads(match.group())
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
         except json.JSONDecodeError:
             pass
+        match = re.search(r"\{[\s\S]*\}", candidate)
+        if match:
+            try:
+                parsed = json.loads(match.group())
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
     return None
 
 
@@ -337,6 +359,26 @@ def make_cover(
         "counterexample_attempt": item.get("counterexample_attempt", ""),
         "bracket_alignment": item.get("bracket_alignment", "all"),
     }
+
+
+def is_implication_reply(reply: object) -> TypeGuard[dict]:
+    """A complete reply: both relationship lists, each a list of objects
+    naming a group (an empty title would substring-match any group).
+
+    Anything else (an error object, a missing or malformed list) counts as a
+    failure (production caches nothing and retries the group); two empty
+    lists are a real answer.
+    """
+    return isinstance(reply, dict) and all(
+        isinstance(reply.get(key), list)
+        and all(
+            isinstance(item, dict)
+            and isinstance(item.get("group_title"), str)
+            and item["group_title"].strip()
+            for item in reply[key]
+        )
+        for key in ("implied_by", "implies")
+    )
 
 
 def derive_covers(
@@ -381,15 +423,6 @@ def derive_covers(
     }
 
 
-def empty_implication(group: dict) -> dict:
-    return {
-        "group_id": group["group_id"],
-        "title": group["title"],
-        "yes_covered_by": [],
-        "no_covered_by": [],
-    }
-
-
 # =============================================================================
 # EXTRACTION (concurrent, like extract_implications_batch)
 # =============================================================================
@@ -397,7 +430,8 @@ def empty_implication(group: dict) -> dict:
 
 async def extract_all(
     targets: list[dict], all_groups: list[dict], model: str
-) -> list[dict]:
+) -> tuple[list[dict], int]:
+    """Implications for the targets that got a parsed reply, and the failed count."""
     group_titles_text = "\n".join(
         f"{i}. {format_group_for_prompt(g)}" for i, g in enumerate(all_groups, 1)
     )
@@ -412,7 +446,7 @@ async def extract_all(
     }
     async with httpx.AsyncClient(timeout=LLM_TIMEOUT, headers=headers) as client:
 
-        async def process(target: dict) -> dict:
+        async def process(target: dict) -> dict | None:
             nonlocal done
             async with semaphore:
                 prompt = build_prompt(group_titles_text, target)
@@ -423,11 +457,14 @@ async def extract_all(
                             complete(client, model, prompt), timeout=ATTEMPT_TIMEOUT
                         )
                         parsed = extract_json_from_response(str(reply))
-                        result = (
-                            derive_covers(parsed, target, by_title, by_title_lower)
-                            if parsed
-                            else empty_implication(target)
-                        )
+                        if is_implication_reply(parsed):
+                            result = derive_covers(
+                                parsed, target, by_title, by_title_lower
+                            )
+                        else:
+                            # Not retried: the same prompt would likely fail
+                            # the same way. Production leaves it for next run.
+                            log.warning(f"Unparseable reply {target['title'][:40]}")
                         break
                     except asyncio.TimeoutError:
                         log.warning(
@@ -449,9 +486,13 @@ async def extract_all(
                             await asyncio.sleep(1)
                             continue
                         break
-                if result is None:
-                    result = empty_implication(target)
                 done += 1
+                if result is None:
+                    log.error(
+                        f"[{done}/{len(targets)}] {target['title'][:50]}: failed "
+                        "(production caches nothing and retries next run)"
+                    )
+                    return None
                 log.info(
                     f"[{done}/{len(targets)}] {target['title'][:50]}: "
                     f"{len(result['yes_covered_by'])} YES, "
@@ -459,7 +500,11 @@ async def extract_all(
                 )
                 return result
 
-        return await asyncio.gather(*(process(t) for t in targets))
+        results = await asyncio.gather(*(process(t) for t in targets))
+    implications = sorted(
+        (r for r in results if r is not None), key=lambda i: i["group_id"]
+    )
+    return implications, len(results) - len(implications)
 
 
 # =============================================================================
@@ -489,7 +534,6 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    load_dotenv(Path(__file__).parent.parent / ".env")
     in_folder = find_run(args.run)
     groups = json.loads((in_folder / "groups.json").read_text(encoding="utf-8"))
     targets = groups[: args.limit] if args.limit else groups
@@ -513,7 +557,7 @@ def main() -> None:
         sys.exit("Set IMPLICATIONS_MODEL and OPENROUTER_API_KEY (in .env)")
     log.info(f"Model: {model}")
 
-    implications = asyncio.run(extract_all(targets, groups, model))
+    implications, failed = asyncio.run(extract_all(targets, groups, model))
     extracted_at = datetime.now(timezone.utc).isoformat()
     for impl in implications:  # the two columns state.get_all_implications() adds
         impl["extracted_at"] = extracted_at
@@ -530,6 +574,7 @@ def main() -> None:
         "model": model,
         "groups": len(groups),
         "targets": len(targets),
+        "failed": failed,
         "with_covers": sum(
             1 for i in implications if i["yes_covered_by"] or i["no_covered_by"]
         ),

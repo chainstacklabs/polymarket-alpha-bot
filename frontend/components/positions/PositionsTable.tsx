@@ -1,15 +1,24 @@
 'use client'
 
 import { useState, useRef, useCallback, useEffect } from 'react'
-import type { Position } from '@/app/positions/page'
+import type { BusyMap, Position } from '@/app/positions/page'
 import { PositionTableRow } from './PositionTableRow'
 
 interface PositionsTableProps {
   positions: Position[]
   onRefresh: () => void
+  busy: BusyMap
+  onBeginAction: (positionId: string, action: string) => boolean
+  onEndAction: (positionId: string) => void
 }
 
-export function PositionsTable({ positions, onRefresh }: PositionsTableProps) {
+export function PositionsTable({
+  positions,
+  onRefresh,
+  busy,
+  onBeginAction,
+  onEndAction,
+}: PositionsTableProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const [scrollState, setScrollState] = useState({
     atTop: true,
@@ -86,6 +95,9 @@ export function PositionsTable({ positions, onRefresh }: PositionsTableProps) {
                   key={position.position_id}
                   position={position}
                   onRefresh={onRefresh}
+                  busyAction={busy[position.position_id] ?? null}
+                  onBeginAction={onBeginAction}
+                  onEndAction={onEndAction}
                 />
               ))}
             </tbody>

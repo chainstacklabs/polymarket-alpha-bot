@@ -1,10 +1,14 @@
 """
-Singleton model loaders for production pipeline.
+LLM client for the production pipeline (OpenRouter).
 
-Models are loaded once and reused across all pipeline steps.
+One client per (event loop, model): the pipeline runs in a worker thread with
+its own event loop while the market poller runs on the server's loop, and an
+httpx client must not be used or closed from a loop other than its own.
 """
 
+import asyncio
 import os
+import weakref
 
 import httpx
 from loguru import logger
@@ -16,9 +20,14 @@ from loguru import logger
 # OpenRouter LLM configuration
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
-# Request settings
-LLM_TIMEOUT = 60.0
+# Request settings. Reasoning models validating a 32-pair batch can think for
+# minutes, so the default is generous; override with LLM_TIMEOUT_SECONDS.
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT_SECONDS", "180"))
 LLM_MAX_RETRIES = 3
+
+# Rate limits and gateway errors (OpenRouter / provider overloaded) are worth
+# retrying with backoff; other HTTP errors are not.
+_RETRY_STATUS = (429, 502, 503, 504)
 
 
 class LLMAuthError(RuntimeError):
@@ -129,8 +138,6 @@ class LLMClient:
                 if data.get("error"):
                     reason += f", error: {data['error'].get('message', data['error'])}"
                 if finish not in _NO_RETRY_FINISH and attempt < LLM_MAX_RETRIES - 1:
-                    import asyncio
-
                     logger.warning(
                         f"{self.model} returned no text ({reason}); retrying"
                     )
@@ -140,12 +147,11 @@ class LLMClient:
 
             except httpx.HTTPStatusError as e:
                 status_code = e.response.status_code
-                if status_code == 429:
-                    # Rate limited, wait and retry
-                    import asyncio
-
-                    wait_time = 2**attempt
-                    logger.warning(f"Rate limited, waiting {wait_time}s...")
+                if status_code in _RETRY_STATUS and attempt < LLM_MAX_RETRIES - 1:
+                    wait_time = 2 ** (attempt + 1)
+                    logger.warning(
+                        f"{self.model}: HTTP {status_code}, retrying in {wait_time}s"
+                    )
                     await asyncio.sleep(wait_time)
                     continue
                 if status_code in (401, 403):
@@ -160,9 +166,7 @@ class LLMClient:
 
             except httpx.RequestError:
                 if attempt < LLM_MAX_RETRIES - 1:
-                    import asyncio
-
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(2 ** (attempt + 1))
                     continue
                 raise
 
@@ -185,8 +189,6 @@ class LLMClient:
         Returns:
             List of response texts
         """
-        import asyncio
-
         semaphore = asyncio.Semaphore(max_concurrency)
 
         async def limited_complete(messages: list[dict]) -> str:
@@ -209,35 +211,49 @@ class LLMClient:
         await self.close()
 
 
-# Singleton instances (keyed by model)
-_llm_clients: dict[str, LLMClient] = {}
+# Clients per event loop, then per model. Weak keys: a finished loop (e.g. a
+# pipeline run's asyncio.run) drops its entry without touching other loops.
+_llm_clients: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# Clients created outside a running loop (sync callers, tests).
+_no_loop_clients: dict[str, LLMClient] = {}
+
+
+def _loop_clients() -> dict[str, LLMClient]:
+    """The client table for the running event loop (or the no-loop table)."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return _no_loop_clients
+    clients = _llm_clients.get(loop)
+    if clients is None:
+        clients = {}
+        _llm_clients[loop] = clients
+    return clients
 
 
 def get_llm_client(model: str) -> LLMClient:
     """
-    Get LLM client for the specified model.
+    Get the LLM client for `model` on the running event loop.
 
     Args:
         model: Model identifier from OpenRouter (see https://openrouter.ai/models)
 
     Returns:
-        LLMClient instance for the specified model
+        LLMClient instance owned by the current event loop
     """
-    global _llm_clients
-
-    if model not in _llm_clients:
-        _llm_clients[model] = LLMClient(model=model)
+    clients = _loop_clients()
+    if model not in clients:
+        clients[model] = LLMClient(model=model)
         logger.debug(f"Created LLM client for model: {model}")
-
-    return _llm_clients[model]
+    return clients[model]
 
 
 async def close_all_llm_clients() -> None:
-    """Close all LLM client connections."""
-    global _llm_clients
-    for client in _llm_clients.values():
+    """Close the running event loop's LLM clients (other loops keep theirs)."""
+    clients = _loop_clients()
+    for client in list(clients.values()):
         await client.close()
-    _llm_clients = {}
+    clients.clear()
 
 
 # =============================================================================
@@ -248,4 +264,5 @@ async def close_all_llm_clients() -> None:
 def clear_model_cache() -> None:
     """Clear cached LLM clients (for testing)."""
     global _llm_clients
-    _llm_clients = {}
+    _llm_clients = weakref.WeakKeyDictionary()
+    _no_loop_clients.clear()

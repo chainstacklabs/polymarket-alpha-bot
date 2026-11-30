@@ -20,10 +20,14 @@ cached or not: same market/group, deadlines, cost under $1, and numeric
 ladders where some value makes both legs lose.
 
 Caching:
-    Validated pairs are cached in SQLite by pair_id (hash of
-    target+cover+positions) and reused until VALIDATION_PROMPT_VERSION changes.
+    Every explicit LLM verdict (valid or invalid) is cached in SQLite by
+    pair_id (hash of target+cover+positions) and reused until
+    VALIDATION_PROMPT_VERSION changes. A failed call (timeout, HTTP error,
+    unparseable reply, pair missing from the reply) caches nothing: those
+    pairs are left out of this run and sent again on the next one.
 """
 
+import math
 import os
 from datetime import datetime
 from typing import Callable
@@ -491,12 +495,34 @@ HEDGE LOGIC: When target_{pair["target_position"]} loses, cover should pay out.
 # =============================================================================
 
 
+def is_explicit_verdict(entry: object) -> bool:
+    """A reply entry with a pair_id and a boolean is_valid; a positive one
+    also needs a finite numeric viability_score. Anything else isn't cached, so the
+    pair is retried; an explicit negative is kept even without a score."""
+    if not isinstance(entry, dict) or not entry.get("pair_id"):
+        return False
+    if not isinstance(entry.get("is_valid"), bool):
+        return False
+    if entry["is_valid"]:
+        try:
+            score = float(entry.get("viability_score"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(score):  # "Infinity" would pass any threshold
+            return False
+    return True
+
+
 async def validate_batch(
     pairs: list[dict],
     llm_model: str,
     batch_num: int,
 ) -> dict[str, dict]:
-    """Validate a batch of pairs via LLM."""
+    """Validate a batch of pairs via LLM.
+
+    Returns {pair_id: verdict} for the pairs the model answered. A failed call
+    returns {} so nothing is cached as invalid.
+    """
     llm = get_llm_client(llm_model)
 
     pairs_text = "\n".join(format_pair_for_validation(p) for p in pairs)
@@ -510,35 +536,24 @@ async def validate_batch(
 
         result = extract_json_from_response(str(response))
 
-        if not result or "validations" not in result:
+        if not result or not isinstance(result.get("validations"), list):
+            # No verdicts: the pairs stay unvalidated and are retried next run.
             logger.warning(f"Batch {batch_num}: Failed to parse LLM response")
-            return {
-                p["pair_id"]: {
-                    "viability_score": 0,
-                    "is_valid": False,
-                    "temporal_valid": False,
-                    "logical_valid": False,
-                    "rejection_reason": "LLM validation failed",
-                }
-                for p in pairs
-            }
+            return {}
 
-        return {v["pair_id"]: v for v in result.get("validations", [])}
+        return {
+            str(v["pair_id"]): v
+            for v in result["validations"]
+            if is_explicit_verdict(v)
+        }
 
     except LLMAuthError:
         # Credentials failure — abort the run instead of marking every pair
         # invalid and silently producing 0 portfolios.
         raise
     except Exception as e:
-        logger.error(f"Batch {batch_num} error: {e}")
-        return {
-            p["pair_id"]: {
-                "viability_score": 0,
-                "is_valid": False,
-                "rejection_reason": f"Error: {e}",
-            }
-            for p in pairs
-        }
+        logger.error(f"Batch {batch_num} error (retried next run): {e}")
+        return {}
 
 
 # =============================================================================
@@ -583,10 +598,11 @@ async def validate_pairs(
     pairs_to_validate = []
     cached_validations = {}
 
+    current_verdicts = state.get_validation_verdicts(VALIDATION_PROMPT_VERSION)
     for pair in candidate_pairs:
         pair_id = pair["pair_id"]
-        cached = state.get_validated_pair(pair_id)
-        if cached and cached.get("prompt_version") == VALIDATION_PROMPT_VERSION:
+        cached = current_verdicts.get(pair_id)
+        if cached:
             cached_validations[pair_id] = cached
         else:
             pairs_to_validate.append(pair)
@@ -624,6 +640,7 @@ async def validate_pairs(
     # Validate new pairs in batches (parallel with semaphore-based rate limiting)
     import asyncio
 
+    sent_ids = {p["pair_id"] for p in pairs_to_validate}
     all_validations = dict(cached_validations)
     new_validated_pairs = []
     lock = asyncio.Lock()
@@ -646,16 +663,20 @@ async def validate_pairs(
         async with semaphore:
             validations = await validate_batch(batch, model, batch_num)
 
-            # Prepare valid pairs for caching
+            # Cache every explicit verdict, valid or not, so an invalid pair
+            # isn't paid for again. Pairs without a verdict (failed call, or
+            # missing from the reply) are not cached and get retried.
             pairs_to_cache = []
             auto_rejected = 0
             for pair in batch:
                 pair_id = pair["pair_id"]
-                validation = validations.get(pair_id, {})
+                validation = validations.get(pair_id)
+                if validation is None:
+                    continue
                 analysis = validation.get("brief_analysis", "")
 
                 # Check LLM's is_valid flag
-                llm_valid = validation.get("is_valid", False)
+                llm_valid = validation.get("is_valid") is True
 
                 # Auto-reject if analysis contains concerning keywords
                 if llm_valid and should_auto_reject(analysis):
@@ -666,22 +687,30 @@ async def validate_pairs(
                     auto_rejected += 1
                     llm_valid = False
 
-                if llm_valid:
-                    pairs_to_cache.append(
-                        {
-                            "pair_id": pair_id,
-                            "target_group_id": pair["target_group_id"],
-                            "target_market_id": pair["target_market_id"],
-                            "target_position": pair["target_position"],
-                            "cover_group_id": pair["cover_group_id"],
-                            "cover_market_id": pair["cover_market_id"],
-                            "cover_position": pair["cover_position"],
-                            "cover_probability": pair.get("cover_probability", 0),
-                            "viability_score": validation.get("viability_score", 0),
-                            "is_valid": True,
-                            "validation_reason": analysis,
-                        }
-                    )
+                try:
+                    score = float(validation.get("viability_score", 0) or 0)
+                except (TypeError, ValueError):
+                    score = 0.0
+                validation["viability_score"] = score
+                validation["is_valid"] = llm_valid
+
+                pairs_to_cache.append(
+                    {
+                        "pair_id": pair_id,
+                        "target_group_id": pair["target_group_id"],
+                        "target_market_id": pair["target_market_id"],
+                        "target_position": pair["target_position"],
+                        "cover_group_id": pair["cover_group_id"],
+                        "cover_market_id": pair["cover_market_id"],
+                        "cover_position": pair["cover_position"],
+                        "cover_probability": pair.get("cover_probability", 0),
+                        "viability_score": score,
+                        "is_valid": llm_valid,
+                        "validation_reason": analysis
+                        or validation.get("rejection_reason")
+                        or "",
+                    }
+                )
 
             if auto_rejected > 0:
                 logger.info(
@@ -695,7 +724,9 @@ async def validate_pairs(
                     state.add_validated_pairs(
                         pairs_to_cache, model, prompt_version=VALIDATION_PROMPT_VERSION
                     )
-                    new_validated_pairs.extend(pairs_to_cache)
+                    new_validated_pairs.extend(
+                        p for p in pairs_to_cache if p["is_valid"]
+                    )
 
                 completed_batches += 1
                 if progress_callback:
@@ -720,9 +751,13 @@ async def validate_pairs(
 
     for pair in candidate_pairs:
         pair_id = pair["pair_id"]
-        validation = all_validations.get(pair_id, {})
+        validation = all_validations.get(pair_id)
+        if validation is None:
+            if pair_id in sent_ids:
+                rejection_reasons["llm_failed"] += 1
+            continue  # too costly to validate now, or no verdict yet
 
-        score = validation.get("viability_score", 0)
+        score = validation.get("viability_score", 0) or 0
         is_valid = validation.get("is_valid", False)
 
         if score >= min_viability and is_valid:
@@ -735,8 +770,6 @@ async def validate_pairs(
                 rejection_reasons["logical"] += 1
             elif not validation.get("entity_valid", True):
                 rejection_reasons["entity"] += 1
-            elif "LLM" in str(validation.get("rejection_reason", "")):
-                rejection_reasons["llm_failed"] += 1
             else:
                 rejection_reasons["low_score"] += 1
 
