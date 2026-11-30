@@ -1,5 +1,6 @@
 """Shared path constants and URLs for the backend."""
 
+import re
 from pathlib import Path
 
 # Backend root (where pyproject.toml lives)
@@ -21,12 +22,17 @@ SEED_DIR = DATA_DIR / "_seed"
 GAMMA_API_BASE_URL = "https://gamma-api.polymarket.com"
 
 
+class InvalidMarketIdError(ValueError):
+    """A market id that isn't a canonical Gamma id (digits, no leading zero)."""
+
+
 def gamma_market_url(market_id: str) -> str:
     """Gamma URL for one market. Gamma market ids are numeric; anything else
-    (e.g. "../x" or "1?y=") could steer the request to another path, so it
-    raises ValueError instead."""
-    if not str(market_id).isascii() or not str(market_id).isdigit():
-        raise ValueError(f"Invalid market id: {market_id!r}")
+    (e.g. "../x" or "1?y=") could steer the request to another path, and a
+    padded id ("007") would be stored under a key price and fee lookups never
+    match, so both raise InvalidMarketIdError."""
+    if not isinstance(market_id, str) or not re.fullmatch(r"[1-9][0-9]*", market_id):
+        raise InvalidMarketIdError(f"Invalid market id: {market_id!r}")
     return f"{GAMMA_API_BASE_URL}/markets/{int(market_id)}"
 
 

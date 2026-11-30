@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 from loguru import logger
 
 from server.routers.wallet import get_wallet_manager
+from core.paths import InvalidMarketIdError
 from core.trading.executor import TradingExecutor, fee_stub
 from core.trading.locks import buy_lock, wallet_lock
 
@@ -322,7 +323,7 @@ async def estimate_buy_pair(req: BuyPairRequest):
             # Only the splits are paid up front.
             sufficient_balance=balances.pusd >= total_cost,
         )
-    except ValueError as e:
+    except InvalidMarketIdError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
