@@ -8,7 +8,7 @@ import httpx
 from loguru import logger
 
 from core.http_retry import fetch_json_with_retry
-from core.paths import GAMMA_API_BASE_URL
+from core.paths import gamma_market_url
 from core.positions.service import (
     LEG_ROLES,
     PositionService,
@@ -106,9 +106,7 @@ class PositionManager:
     async def _get_market_info(self, market_id: str) -> dict:
         """Fetch market info from Polymarket API."""
         async with httpx.AsyncClient(timeout=30.0) as http:
-            return await fetch_json_with_retry(
-                http, f"{GAMMA_API_BASE_URL}/markets/{market_id}"
-            )
+            return await fetch_json_with_retry(http, gamma_market_url(market_id))
 
     def _merge_tokens(
         self,

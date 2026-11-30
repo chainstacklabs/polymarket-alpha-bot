@@ -181,6 +181,7 @@ def test_older_position_shares_are_seeded_from_its_part(tmp_path):
     )
     svc = PositionService(storage=storage, wallet=MagicMock())
     svc.read_token_balance = lambda token_id, protocol="v1": WALLET.get(token_id, 0.0)
+    svc.leg_payout_rates = lambda entry, side: None  # no live chain/Gamma calls
 
     assert PositionManager(MagicMock(), storage, svc)._start_tracking("b") is None
     saved = storage.get("b")

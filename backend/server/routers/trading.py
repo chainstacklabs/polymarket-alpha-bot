@@ -322,5 +322,7 @@ async def estimate_buy_pair(req: BuyPairRequest):
             # Only the splits are paid up front.
             sufficient_balance=balances.pusd >= total_cost,
         )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

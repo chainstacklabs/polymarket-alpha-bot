@@ -15,7 +15,7 @@ from loguru import logger
 
 from core.http_retry import fetch_json_with_retry
 from core.markets import market_version, outcome_token_ids
-from core.paths import GAMMA_API_BASE_URL
+from core.paths import gamma_market_url
 from core.trading.units import floor_shares, floor_units, from_base_units, to_base_units
 from core.wallet.manager import WalletManager
 
@@ -126,9 +126,7 @@ class TradingExecutor:
     async def get_market_info(self, market_id: str) -> MarketInfo:
         """Fetch market info from Polymarket API."""
         async with httpx.AsyncClient(timeout=30.0) as http:
-            data = await fetch_json_with_retry(
-                http, f"{GAMMA_API_BASE_URL}/markets/{market_id}"
-            )
+            data = await fetch_json_with_retry(http, gamma_market_url(market_id))
 
         version = market_version(data)
         if version is None:

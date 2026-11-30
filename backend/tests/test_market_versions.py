@@ -84,7 +84,7 @@ class TestExecutor:
             "core.trading.executor.fetch_json_with_retry",
             AsyncMock(return_value=data),
         ):
-            return asyncio.run(executor.get_market_info("m1"))
+            return asyncio.run(executor.get_market_info("1"))
 
     def test_v2_market_uses_position_ids(self):
         info = self._run({**_market("m1", "v2"), "conditionId": "0x01ab"})

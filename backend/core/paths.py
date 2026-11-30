@@ -20,5 +20,15 @@ SEED_DIR = DATA_DIR / "_seed"
 # Polymarket Gamma API (REST)
 GAMMA_API_BASE_URL = "https://gamma-api.polymarket.com"
 
+
+def gamma_market_url(market_id: str) -> str:
+    """Gamma URL for one market. Gamma market ids are numeric; anything else
+    (e.g. "../x" or "1?y=") could steer the request to another path, so it
+    raises ValueError instead."""
+    if not str(market_id).isascii() or not str(market_id).isdigit():
+        raise ValueError(f"Invalid market id: {market_id!r}")
+    return f"{GAMMA_API_BASE_URL}/markets/{int(market_id)}"
+
+
 # Polymarket CLOB API (WebSocket)
 CLOB_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
