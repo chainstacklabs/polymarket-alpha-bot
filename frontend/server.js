@@ -33,9 +33,9 @@ app.prepare().then(() => {
 
     // Skip WebSocket paths - they should only be handled by upgrade event
     if (parsedUrl.pathname?.startsWith('/ws')) {
-      console.log(
-        `HTTP request to WS path (should be upgrade): ${parsedUrl.pathname}`
-      )
+      // Strip CR/LF so a crafted path can't forge extra log lines.
+      const safePath = parsedUrl.pathname.replace(/[\r\n]/g, '')
+      console.log(`HTTP request to WS path (should be upgrade): ${safePath}`)
       res.writeHead(426, { 'Content-Type': 'text/plain' })
       res.end('Upgrade Required')
       return
@@ -52,7 +52,7 @@ app.prepare().then(() => {
     // Only proxy our API WebSockets (/ws/*)
     // Let Next.js handle its own WebSockets (/_next/webpack-hmr for HMR)
     if (pathname?.startsWith('/ws')) {
-      console.log(`WebSocket upgrade: ${pathname}`)
+      console.log(`WebSocket upgrade: ${pathname.replace(/[\r\n]/g, '')}`)
       wsProxy.upgrade(req, socket, head)
     }
     // Don't destroy other sockets - Next.js needs them for HMR

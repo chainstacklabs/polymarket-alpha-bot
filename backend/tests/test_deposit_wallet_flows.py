@@ -138,7 +138,7 @@ def test_market_share_minimum_read_from_gamma():
     with patch(
         "core.trading.executor.fetch_json_with_retry", AsyncMock(return_value=data)
     ):
-        info = asyncio.run(ex.get_market_info("m1"))
+        info = asyncio.run(ex.get_market_info("1"))
     assert info.min_order_shares == 15.0
 
 

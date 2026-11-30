@@ -9,7 +9,7 @@ from web3 import Web3
 from loguru import logger
 
 from core.markets import outcome_token_ids
-from core.paths import GAMMA_API_BASE_URL
+from core.paths import GAMMA_API_BASE_URL, gamma_market_url
 from core.positions.redeem import (
     CTF_PAYOUT_ABI,
     OUTCOME_INDEX,
@@ -491,9 +491,7 @@ class PositionService:
         # Fallback to HTTP call if not in resolver
         try:
             with httpx.Client(timeout=10.0) as client:
-                resp = client.get(
-                    f"{GAMMA_API_BASE_URL}/markets/{market_id}"
-                )
+                resp = client.get(gamma_market_url(market_id))
                 data = resp.json()
                 clob_tokens = outcome_token_ids(data)
                 if len(clob_tokens) >= 2:
@@ -508,7 +506,7 @@ class PositionService:
         """A market's conditionId from Gamma (cached; it never changes)."""
         if market_id not in self._condition_cache:
             with httpx.Client(timeout=10.0) as client:
-                data = client.get(f"{GAMMA_API_BASE_URL}/markets/{market_id}").json()
+                data = client.get(gamma_market_url(market_id)).json()
             cid = data.get("conditionId") or ""
             if not cid:
                 return ""
