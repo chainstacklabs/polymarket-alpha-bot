@@ -148,6 +148,25 @@ def test_content_change_with_same_count_triggers_full_reload(service, tmp_path):
     assert not service.update_prices({}).full_reload
 
 
+def test_periodic_reload_still_sends_the_incoming_changes(service, tmp_path):
+    _write(tmp_path, [_portfolio("a", "ta", "ca"), _portfolio("b", "tb", "cb")])
+    service.update_prices({})  # clients have this file
+    live = {"ta": _quote(yes_ask=0.4), "ca": _quote(no_ask=0.45)}
+    assert service.update_prices(live).changed
+
+    # The 60 s reload is due when a disconnect notice comes in: the reload
+    # applies it first, and clients must still hear of it
+    service._last_load -= timedelta(hours=1)
+    stale = {"ta": _quote(yes_ask=0.4, stale=True)}
+    delta = service.update_prices(stale)
+    assert not delta.full_reload
+    assert [(p["pair_id"], p["prices_live"]) for p in delta.changed] == [("a", False)]
+
+    # A reload that changes nothing sends nothing
+    service._last_load -= timedelta(hours=1)
+    assert service.update_prices({}).is_empty()
+
+
 # ── price aggregation ────────────────────────────────────────────────────
 
 
@@ -445,6 +464,40 @@ def test_corrupt_positions_keep_the_last_subscriptions(monkeypatch, tmp_path):
     asyncio.run(resolver.refresh())
     assert resolver.get_all_market_tokens() == {}
     assert not resolver.should_refresh()
+
+
+@pytest.mark.parametrize("doc", ["{}", '"x"', "3", '{"portfolios": {}}'])
+def test_source_that_is_not_a_list_keeps_the_last_subscriptions(
+    monkeypatch, tmp_path, doc
+):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    _write(tmp_path, [])
+    name = "portfolios.json" if "portfolios" in doc else "positions.json"
+    (tmp_path / name).write_text(doc)
+    resolver = _subscribed_resolver()
+    asyncio.run(resolver.refresh())
+    assert resolver.get_all_market_tokens() == {"m": ["t1", "t2"]}
+    assert resolver.should_refresh()  # not recorded as an empty source
+
+
+def test_failed_read_of_unchanged_file_retries_the_changed_one(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr_module, "LIVE_DIR", tmp_path)
+    _write(tmp_path, [])
+    (tmp_path / "positions.json").write_text("[]")
+    resolver = _subscribed_resolver()  # subscribed from these two files
+    resolver._portfolios_mtime = tr_module._mtime(tmp_path / "portfolios.json")
+    resolver._positions_mtime = tr_module._mtime(tmp_path / "positions.json")
+    assert not resolver.should_refresh()
+
+    # portfolios.json changes; the read of the unchanged positions.json fails
+    _write(tmp_path, [_portfolio("a", "ta", "ca")])
+    resolver._portfolios_mtime = -1.0  # differs whatever the fs mtime resolution
+    real = resolver._load_market_ids_from_positions
+    resolver._load_market_ids_from_positions = lambda: (None, real()[1])
+    asyncio.run(resolver.refresh())
+    resolver._load_market_ids_from_positions = real
+    assert resolver.get_all_market_tokens() == {"m": ["t1", "t2"]}  # kept
+    assert resolver.should_refresh()  # the portfolio change is still pending
 
 
 def test_deleting_a_source_file_triggers_one_refresh(monkeypatch, tmp_path):

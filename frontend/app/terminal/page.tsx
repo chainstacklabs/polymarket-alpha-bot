@@ -192,8 +192,9 @@ export default function TerminalPage() {
     ? sortedPortfolios.findIndex((p) => p.pair_id === highlightedId)
     : -1
 
-  // Transport up and the shown quotes fresh: while the price feed is down
-  // every portfolio comes with prices_live false
+  // Transport up and the price feed delivering: while the feed is down every
+  // portfolio comes with prices_live false. Which rows are stale is shown by
+  // the table footer, per displayed row.
   const pricesLive =
     connected &&
     (portfolios.length === 0 || portfolios.some((p) => p.prices_live === true))

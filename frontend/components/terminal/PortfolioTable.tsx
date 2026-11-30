@@ -1,6 +1,6 @@
 'use client'
 
-import { useRef, useCallback, useEffect, useState, memo } from 'react'
+import { useRef, useCallback, useEffect, useMemo, useState, memo } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Portfolio } from '@/hooks/usePortfolioPrices'
 import { PriceChangeIndicator } from '@/components/PriceFlash'
@@ -143,6 +143,11 @@ export function PortfolioTable({
   onSelect,
   onToggleFavorite,
 }: PortfolioTableProps) {
+  // Rows shown without a fresh quote: the footer must not call them live
+  const staleCount = useMemo(
+    () => portfolios.filter((p) => p.prices_live !== true).length,
+    [portfolios]
+  )
   const styles = densityStyles[density]
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const [scrollState, setScrollState] = useState({
@@ -426,9 +431,17 @@ export function PortfolioTable({
           {pinnedCount > 0 && (
             <span className="ml-2 text-amber">★ {pinnedCount} pinned</span>
           )}
-          {connected && (
-            <span className="ml-2 text-emerald">● Live prices</span>
-          )}
+          {connected &&
+            (staleCount === 0 ? (
+              <span className="ml-2 text-emerald">● Live prices</span>
+            ) : (
+              <span
+                className="ml-2 text-amber cursor-help"
+                title="These rows show their last known prices: no fresh quote for a leg (outside the live-priced top portfolios, or its feed dropped)"
+              >
+                ● Live prices · {staleCount} stale
+              </span>
+            ))}
           {selectedIndex >= 0 && (
             <span className="ml-2 text-cyan">
               • Row {selectedIndex + 1} selected

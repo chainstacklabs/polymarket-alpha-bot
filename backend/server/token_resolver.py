@@ -158,19 +158,23 @@ class TokenResolver:
 
     async def refresh(self) -> None:
         """Reload market IDs and refetch token mapping from Gamma API."""
-        portfolio_events = await self._load_market_ids_from_portfolios()
-        position_ids = self._load_market_ids_from_positions()
-        if (portfolio_events is None or position_ids is None) and self._token_map:
+        events, events_mtime = await self._load_market_ids_from_portfolios()
+        position_ids, positions_mtime = self._load_market_ids_from_positions()
+        # Both mtimes are recorded only when both reads succeed: a failed read
+        # of an unchanged file must not hide a change to the other one, so
+        # the next check retries both.
+        if events is not None and position_ids is not None:
+            self._portfolios_mtime = events_mtime
+            self._positions_mtime = positions_mtime
+        elif self._token_map:
             logger.warning("Keeping the current subscriptions: a source failed to load")
             return
-        market_events = dict(portfolio_events or {})
+        market_events = dict(events or {})
         for market_id in position_ids or set():
             market_events.setdefault(market_id, None)
 
         self._sources_empty = (
-            not market_events
-            and portfolio_events is not None
-            and position_ids is not None
+            not market_events and events is not None and position_ids is not None
         )
         if not market_events:
             logger.warning("No market IDs found in portfolios.json or positions")
@@ -182,23 +186,26 @@ class TokenResolver:
 
         await self._fetch_token_map(market_events)
 
-    async def _load_market_ids_from_portfolios(self) -> dict[str, str | None] | None:
-        """Market IDs of the top portfolios -> their event (group) ID.
+    async def _load_market_ids_from_portfolios(
+        self,
+    ) -> tuple[dict[str, str | None] | None, float | None]:
+        """Market IDs of the top portfolios -> their event (group) ID, and the
+        file's mtime when read.
 
-        None if the file exists but can't be read. The file's mtime is only
-        recorded after a good read, so a failed one is retried next check.
+        None if the file exists but can't be read or isn't a portfolio list.
         """
         portfolios_path = LIVE_DIR / "portfolios.json"
         mtime = _mtime(portfolios_path)
 
         if not portfolios_path.exists():
             logger.warning(f"portfolios.json not found at {portfolios_path}")
-            self._portfolios_mtime = mtime
-            return {}
+            return {}, mtime
 
         try:
             data = json.loads(portfolios_path.read_text())
-            portfolios = data.get("portfolios", []) if isinstance(data, dict) else data
+            portfolios = data.get("portfolios") if isinstance(data, dict) else data
+            if not isinstance(portfolios, list):
+                raise TypeError("not a list of portfolios")
 
             # group_id is the Gamma event ID (groups are built per event)
             market_events: dict[str, str | None] = {}
@@ -210,19 +217,19 @@ class TokenResolver:
             logger.info(
                 f"Loaded {len(market_events)} market IDs from portfolios.json"
             )
-            self._portfolios_mtime = mtime
-            return market_events
+            return market_events, mtime
 
         except (json.JSONDecodeError, OSError, AttributeError, TypeError) as e:
             logger.error(f"Error loading portfolios.json: {e}")
-            return None
+            return None, mtime
 
-    def _load_market_ids_from_positions(self) -> set[str] | None:
-        """Markets of recorded positions (read-only), so they stay priced.
+    def _load_market_ids_from_positions(self) -> tuple[set[str] | None, float | None]:
+        """Markets of recorded positions (read-only), so they stay priced, and
+        the file's mtime when read.
 
-        None if the file exists but can't be read or parsed (PositionStorage
-        would report a corrupt file as no positions). The mtime is recorded
-        only after a good read, as for portfolios.
+        None if the file exists but can't be read or isn't a list of
+        positions (PositionStorage refuses such a file; reading it as no
+        positions would drop their subscriptions).
         """
         positions_path = LIVE_DIR / "positions.json"
         mtime = _mtime(positions_path)
@@ -230,6 +237,8 @@ class TokenResolver:
             entries = (
                 json.loads(positions_path.read_text()) if mtime is not None else []
             )
+            if not isinstance(entries, list):
+                raise TypeError("not a list of positions")
             ids = set()
             for entry in entries:
                 for side in ("target", "cover"):
@@ -237,9 +246,8 @@ class TokenResolver:
                         ids.add(str(market_id))
         except (json.JSONDecodeError, OSError, AttributeError, TypeError) as e:
             logger.warning(f"Could not read positions for price subscription: {e}")
-            return None
-        self._positions_mtime = mtime
-        return ids
+            return None, mtime
+        return ids, mtime
 
     async def _fetch_markets(
         self, client: httpx.AsyncClient, batch: list[str]
