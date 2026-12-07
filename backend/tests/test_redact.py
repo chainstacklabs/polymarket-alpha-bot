@@ -34,8 +34,7 @@ def test_query_and_userinfo_secrets(monkeypatch):
     url = "https://user:s3cretpass@rpc.example.com/v2?apikey=abcdef123"
     monkeypatch.setenv("CHAINSTACK_NODE", url)
     out = redact(f"POST {url} failed")
-    assert "s3cretpass" not in out and "abcdef123" not in out
-    assert "rpc.example.com" in out
+    assert out == "POST https://rpc.example.com/<redacted> failed"
 
 
 def test_other_urls_and_unset_node_are_untouched(node, monkeypatch):
