@@ -9,9 +9,16 @@ filled and taking_amount the pUSD received.
 from decimal import Decimal
 from unittest.mock import MagicMock, create_autospec
 
+import pytest
 from polymarket import SecureClient
+from polymarket._internal.validation import validate_builder_code
 
-from core.trading.clob import compute_sell_price, sell_via_clob
+from core.trading.clob import (
+    CHAINSTACK_LABS_BUILDER_CODE,
+    builder_code,
+    compute_sell_price,
+    sell_via_clob,
+)
 
 
 def _client(book_price: str = "0.5") -> MagicMock:
@@ -328,3 +335,39 @@ def test_gamma_tick_used_when_the_book_tick_is_unreadable():
     client.place_market_order.return_value = _accepted()
     sell_via_clob(client, "tok", 5.0, 0.005, tick_size=0.001)
     assert client.place_market_order.call_args.kwargs["min_price"] == 0.004
+
+
+class TestBuilderCode:
+    """Chainstack Labs' builder code is on by default; POLY_BUILDER_CODE replaces or disables it."""
+
+    def test_default_code_is_a_valid_bytes32(self):
+        assert validate_builder_code(CHAINSTACK_LABS_BUILDER_CODE)
+
+    def test_unset_uses_chainstack_labs_code(self, monkeypatch):
+        monkeypatch.delenv("POLY_BUILDER_CODE", raising=False)
+        assert builder_code() == CHAINSTACK_LABS_BUILDER_CODE
+
+    @pytest.mark.parametrize("value", ["", "  ", "0x" + "0" * 64, "0X" + "0" * 64])
+    def test_empty_or_zero_disables_it(self, monkeypatch, value):
+        monkeypatch.setenv("POLY_BUILDER_CODE", value)
+        assert builder_code() is None
+
+    def test_own_code_replaces_it(self, monkeypatch):
+        other = "0x" + "ab" * 32
+        monkeypatch.setenv("POLY_BUILDER_CODE", f" {other} ")
+        assert builder_code() == other
+
+    def test_sell_order_carries_the_code(self, monkeypatch):
+        monkeypatch.delenv("POLY_BUILDER_CODE", raising=False)
+        client = _client()
+        client.place_market_order.return_value = _accepted("0xabc123", 5.0)
+        sell_via_clob(client, "token123", 5.0, 0.5)
+        kwargs = client.place_market_order.call_args.kwargs
+        assert kwargs["builder_code"] == CHAINSTACK_LABS_BUILDER_CODE
+
+    def test_sell_order_without_code_when_disabled(self, monkeypatch):
+        monkeypatch.setenv("POLY_BUILDER_CODE", "")
+        client = _client()
+        client.place_market_order.return_value = _accepted("0xabc123", 5.0)
+        sell_via_clob(client, "token123", 5.0, 0.5)
+        assert client.place_market_order.call_args.kwargs["builder_code"] is None

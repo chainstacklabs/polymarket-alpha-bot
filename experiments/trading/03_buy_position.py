@@ -34,6 +34,17 @@ from polymarket.auth import RelayerApiKey
 DEFAULT_MIN_SHARES = 5.0
 SLIPPAGE = Decimal("0.10")  # sell no lower than 10% under what the order book pays
 DELAYED_FILL_TIMEOUT_S = 15.0
+# Chainstack Labs' builder code (0% fee), as in backend/core/trading/clob.py;
+# POLY_BUILDER_CODE empty turns it off, another value replaces it.
+CHAINSTACK_LABS_BUILDER_CODE = "0xdebe426d1ee66b893fe20634da822b8ac99f62e35d806a880a347669ecbd9680"
+
+
+def builder_code() -> str | None:
+    raw = os.environ.get("POLY_BUILDER_CODE")
+    if raw is None:
+        return CHAINSTACK_LABS_BUILDER_CODE
+    code = raw.strip()
+    return None if not code or code.lower() == "0x" + "0" * 64 else code
 
 
 def base_units(amount: float) -> int:
@@ -147,7 +158,12 @@ def main() -> None:
         print(f"split tx: {handle.wait().transaction_hash}")
 
         resp = client.place_market_order(
-            asset_id=unwanted, side="SELL", shares=shares, min_price=floor, order_type="FAK"
+            asset_id=unwanted,
+            side="SELL",
+            shares=shares,
+            min_price=floor,
+            order_type="FAK",
+            builder_code=builder_code(),
         )
         if not getattr(resp, "ok", False):
             print(f"sell rejected: {getattr(resp, 'message', resp)} (you hold both sides)")
