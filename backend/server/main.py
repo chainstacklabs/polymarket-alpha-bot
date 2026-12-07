@@ -12,6 +12,7 @@ from loguru import logger
 
 from core.market_poller import market_poller
 from core.positions.storage import PositionsFileError
+from core.redact import RedactJSONResponses, install_log_redaction
 from server import __version__
 from server.price_aggregation import price_aggregation
 from server.routers import (
@@ -52,6 +53,10 @@ app = FastAPI(
 
 # CORS allow-list + refuse writes from foreign browser origins (see security.py)
 add_origin_protection(app)
+
+# Keep the RPC URL's access key out of logs and API responses (see core/redact.py)
+install_log_redaction()
+app.add_middleware(RedactJSONResponses)
 
 
 @app.exception_handler(PositionsFileError)
