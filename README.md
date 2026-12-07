@@ -66,6 +66,9 @@ Dashboard: http://localhost:3000 · API docs: http://localhost:8000/docs
 | `MARKET_POLLING_ENABLED` | No | Poll for new markets in the background; defaults to `true` |
 | `POLL_INTERVAL_SECONDS` | No | Polling interval; defaults to `60` |
 | `ALLOWED_ORIGINS` | No | Origins allowed to call the API; defaults to the local dashboard |
+| `POLY_BUILDER_CODE` | No | Builder code attached to sell orders; defaults to Chainstack Labs' code (0% fee), empty turns it off |
+
+Sell orders carry Chainstack Labs' Polymarket builder code, which credits the trading volume to Chainstack Labs. It adds no fee and no extra signature or approval. Polymarket lists attributed trades publicly, wallet address included. To turn it off, set `POLY_BUILDER_CODE=` (empty); to use your own code, set it to that code. If your code charges a builder fee, P&L doesn't subtract it.
 
 ### 4. Find pairs
 

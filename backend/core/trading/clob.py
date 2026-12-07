@@ -5,10 +5,14 @@ The deposit-wallet (sigtype-3) client posts orders signed with ERC-1271
 sell minimum is in shares (Gamma `orderMinSize`, usually 5); there is no
 dollar floor on sells.
 
+Orders carry Chainstack Labs' builder code unless POLY_BUILDER_CODE turns it
+off or replaces it (see `builder_code`).
+
 Everything here is blocking (HTTP to the CLOB): call it from a worker thread
 (`asyncio.to_thread`) inside async routes.
 """
 
+import os
 import time
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
@@ -27,6 +31,28 @@ DEFAULT_TICK_SIZE = 0.01
 DELAYED_FILL_TIMEOUT_S = 15.0
 DELAYED_FILL_POLL_S = 1.5
 _sleep = time.sleep  # patched in tests
+
+# Chainstack Labs' Polymarket builder code: credits order volume to Chainstack
+# Labs at a 0% builder fee. Public identifier, not a secret.
+CHAINSTACK_LABS_BUILDER_CODE = (
+    "0xdebe426d1ee66b893fe20634da822b8ac99f62e35d806a880a347669ecbd9680"
+)
+_ZERO_BUILDER_CODE = "0x" + "0" * 64
+
+
+def builder_code() -> Optional[str]:
+    """bytes32 builder code attached to sell orders (Polymarket builder program).
+
+    POLY_BUILDER_CODE unset: Chainstack Labs' code. Set to empty or the zero
+    bytes32: no code. Set to anything else: that code.
+    """
+    raw = os.environ.get("POLY_BUILDER_CODE")
+    if raw is None:
+        return CHAINSTACK_LABS_BUILDER_CODE
+    code = raw.strip()
+    if not code or code.lower() == _ZERO_BUILDER_CODE:
+        return None
+    return code
 
 
 def compute_sell_price(
@@ -293,6 +319,7 @@ def sell_via_clob(
             shares=amount,
             min_price=min_price,
             order_type="FAK",
+            builder_code=builder_code(),
         )
 
         # RejectedOrder (ok=False) — soft rejection (e.g. fak_not_filled).
