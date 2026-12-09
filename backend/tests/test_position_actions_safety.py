@@ -416,3 +416,90 @@ def test_set_relayer_with_a_wrong_password_is_401_and_changes_nothing(
     r = http.post("/wallet/set-relayer", json={**body, "password": "right-password"})
     assert r.status_code == 200
     assert wm.storage.decrypt_relayer_key("right-password") == "rk-new"
+
+
+# ── resolved legs: never sell on CLOB or merge ──────────────────────────
+
+
+@pytest.mark.parametrize("side", ["target", "cover"])
+@pytest.mark.parametrize("token_type", ["wanted", "unwanted"])
+def test_resolved_leg_refuses_clob_sell(tmp_path, side, token_type):
+    pm, storage = _manager(
+        tmp_path,
+        _live(
+            target_resolved=(side == "target"),
+            cover_resolved=(side == "cover"),
+            cover_unwanted_balance=10.0,
+        ),
+    )
+    before = storage.get("pos1")
+    client = _client()
+    result = _run(pm.sell_position_tokens("pos1", side, token_type), client)
+    assert result.success is False
+    assert "resolved" in (result.error or "").lower()
+    client.place_market_order.assert_not_called()
+    assert storage.get("pos1") == before
+
+
+@pytest.mark.parametrize("side", ["target", "cover"])
+def test_resolved_leg_refuses_merge(tmp_path, side):
+    pm, storage = _manager(
+        tmp_path,
+        _live(
+            target_resolved=(side == "target"),
+            cover_resolved=(side == "cover"),
+            cover_unwanted_balance=10.0,
+        ),
+    )
+    before = storage.get("pos1")
+    pm._get_market_info = AsyncMock(side_effect=AssertionError("must not query market info"))
+    result = _run(pm.merge_position_tokens("pos1", side), _client())
+    assert result.success is False
+    assert "resolved" in (result.error or "").lower()
+    assert storage.get("pos1") == before
+
+
+def test_exit_position_skips_resolved_leg_and_exits_open_leg(tmp_path):
+    pm, _ = _manager(
+        tmp_path,
+        _live(
+            target_resolved=True,
+            target_balance=10.0,
+            target_unwanted_balance=0.0,
+            target_current_price=0.0,
+            cover_resolved=False,
+            cover_balance=10.0,
+            cover_unwanted_balance=0.0,
+            cover_current_price=0.88,
+        ),
+    )
+    client = _client()
+    result = _run(pm.exit_position("pos1", slippage=10), client)
+    assert result.success is True
+    assert result.target.error is None
+    assert result.target.sold_wanted == 0
+    assert result.cover.sold_wanted == pytest.approx(4.99)
+    assert client.place_market_order.call_count == 1
+    assert client.place_market_order.call_args.kwargs["asset_id"] == "222"
+    assert "Target: already resolved" in result.message
+
+
+def test_retry_pending_sells_skips_resolved_leg(tmp_path):
+    pm, _ = _manager(
+        tmp_path,
+        _live(
+            target_resolved=True,
+            target_unwanted_balance=10.0,
+            target_current_price=0.0,
+            cover_resolved=False,
+            cover_unwanted_balance=10.0,
+            cover_current_price=0.4,
+        ),
+    )
+    client = _client()
+    result = _run(pm.retry_pending_sells("pos1", slippage=10), client)
+    assert result["success"] is True
+    assert result["target_result"] is None
+    assert result["cover_result"]["success"] is True
+    assert client.place_market_order.call_count == 1
+    assert client.place_market_order.call_args.kwargs["asset_id"] == "221"
