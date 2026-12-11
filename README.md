@@ -15,7 +15,9 @@
 **Alphapoly** finds hedging pairs across correlated **Polymarket** markets and lets you trade them from a dashboard. An LLM pipeline groups related markets and finds where one outcome logically implies another; rule-based checks and a second LLM pass then reject pairs where both legs could lose. The dashboard streams live prices, buys a pair after showing its total cost against your balance, and tracks the P&L of your positions.
 
 > **Also by Chainstack**
-> - [**polyclaw**](https://github.com/chainstacklabs/polyclaw) — agent skill that lets an AI assistant browse and trade Polymarket from chat.
+> - [**polyclaw**](https://github.com/chainstacklabs/polyclaw) — agent skill that lets an AI agent browse and trade Polymarket from chat.
+> - [**hyperliquid-hip-4**](https://github.com/chainstacklabs/hyperliquid-hip-4) — examples and a market-maker bot for Hyperliquid's outcome markets.
+> - [**pumpfun-bonkfun-bot**](https://github.com/chainstacklabs/pumpfun-bonkfun-bot) — Solana trading and sniping bot for pump.fun and Raydium LaunchLab.
 
 ---
 
