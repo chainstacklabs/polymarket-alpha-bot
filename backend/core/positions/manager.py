@@ -243,6 +243,17 @@ class PositionManager:
                 error="Position not found",
             )
 
+        if getattr(position, f"{side}_resolved", False):
+            return SellResult(
+                success=False,
+                token_id="",
+                amount=0,
+                order_id=None,
+                filled=False,
+                recovered_value=0,
+                error=f"{side.capitalize()} market has resolved; redeem resolved tokens instead of selling on CLOB",
+            )
+
         tracking_error = self._start_tracking(position_id)
         if tracking_error:
             return SellResult(
@@ -369,6 +380,15 @@ class PositionManager:
                 merged_amount=0,
                 tx_hash=None,
                 error="Position not found",
+            )
+
+        if getattr(position, f"{side}_resolved", False):
+            return MergeResult(
+                success=False,
+                market_id=getattr(position, f"{side}_market_id", ""),
+                merged_amount=0,
+                tx_hash=None,
+                error=f"{side.capitalize()} market has resolved; redeem resolved tokens instead of merging",
             )
 
         tracking_error = self._start_tracking(position_id)
@@ -525,23 +545,35 @@ class PositionManager:
                 message="Position not found",
             )
 
-        target_result = await self._exit_side(
-            position_id,
-            "target",
-            position.target_balance,
-            position.target_unwanted_balance,
-            slippage,
+        target_resolved = bool(getattr(position, "target_resolved", False))
+        cover_resolved = bool(getattr(position, "cover_resolved", False))
+
+        target_result = (
+            SideExitResult()
+            if target_resolved
+            else await self._exit_side(
+                position_id,
+                "target",
+                position.target_balance,
+                position.target_unwanted_balance,
+                slippage,
+            )
         )
 
         # Invalidate cache between sides so cover gets fresh balances
-        self.service.invalidate_cache()
+        if not target_resolved and not cover_resolved:
+            self.service.invalidate_cache()
 
-        cover_result = await self._exit_side(
-            position_id,
-            "cover",
-            position.cover_balance,
-            position.cover_unwanted_balance,
-            slippage,
+        cover_result = (
+            SideExitResult()
+            if cover_resolved
+            else await self._exit_side(
+                position_id,
+                "cover",
+                position.cover_balance,
+                position.cover_unwanted_balance,
+                slippage,
+            )
         )
 
         # Each merge and sale already recorded its own proceeds.
@@ -564,6 +596,18 @@ class PositionManager:
             errors.append(f"Target: {target_result.error}")
         if cover_result.error:
             errors.append(f"Cover: {cover_result.error}")
+
+        skipped_resolved = []
+        if target_resolved and (
+            position.target_balance >= 0.01 or position.target_unwanted_balance >= 0.01
+        ):
+            skipped_resolved.append("Target")
+        if cover_resolved and (
+            position.cover_balance >= 0.01 or position.cover_unwanted_balance >= 0.01
+        ):
+            skipped_resolved.append("Cover")
+        if skipped_resolved:
+            messages.append(f"{', '.join(skipped_resolved)}: already resolved (use redeem)")
 
         if not messages and not errors:
             msg = "Nothing to exit (no token balances)"
@@ -596,8 +640,8 @@ class PositionManager:
         }
         messages = []
 
-        # Retry target unwanted if balance > 0
-        if position.target_unwanted_balance > 0.01:
+        # Retry target unwanted if unresolved and balance > 0
+        if not getattr(position, "target_resolved", False) and position.target_unwanted_balance > 0.01:
             result = await self.sell_position_tokens(
                 position_id,
                 "target",
@@ -621,8 +665,8 @@ class PositionManager:
                 messages.append(f"Target: {result.error}")
                 results["success"] = False
 
-        # Retry cover unwanted if balance > 0
-        if position.cover_unwanted_balance > 0.01:
+        # Retry cover unwanted if unresolved and balance > 0
+        if not getattr(position, "cover_resolved", False) and position.cover_unwanted_balance > 0.01:
             result = await self.sell_position_tokens(
                 position_id,
                 "cover",
