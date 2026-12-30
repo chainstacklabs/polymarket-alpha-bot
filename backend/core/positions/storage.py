@@ -287,9 +287,9 @@ class PositionStorage:
             positions = self.load_all()
             for p in positions:
                 if p.get("position_id") == position_id:
-                    for field, value in shares.items():
-                        if p.get(f"{field}_shares") is None:
-                            p[f"{field}_shares"] = round(value, 6)
+                    for leg, value in shares.items():
+                        if p.get(f"{leg}_shares") is None:
+                            p[f"{leg}_shares"] = round(value, 6)
                     self.save_all(positions)
                     return True
             return False

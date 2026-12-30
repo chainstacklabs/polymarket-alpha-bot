@@ -2,7 +2,7 @@
 
 Seven scripts that trade Polymarket positions **without the CLOB** on a local Anvil fork of Polygon: split and merge, direct transfers, an atomic escrow, NegRisk conversions, the V2 exchange's operator-only `matchOrders`, and signed intents with ERC-20 wrappers.
 
-**Status:** all seven ran end to end on a fork on 2026-06-22, after Polymarket's April 2026 pUSD upgrade. They cover **standard (v1) CTF markets only** and pick only Gamma markets with `version: "v1"`. Protocol V2 markets (live since 2026-11-23: ExchangeV3, Router, PositionManager) aren't covered.
+**Status:** all seven ran end to end on a fork on 2026-12-30. They cover **standard (v1) CTF markets only** and pick only Gamma markets with `version: "v1"`. Protocol V2 markets (live since 2026-11-23: ExchangeV3, Router, PositionManager) aren't covered.
 
 > **Test keys only.** The fork keeps chain ID 137 and the real contract addresses, so anything signed on it is valid on mainnet. Use Anvil's default accounts, never a real key.
 

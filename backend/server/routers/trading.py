@@ -272,6 +272,8 @@ async def estimate_buy_pair(req: BuyPairRequest):
     from core.fees import taker_fee
 
     wallet_manager = get_wallet_manager()
+    if not wallet_manager.address:
+        raise HTTPException(status_code=400, detail="No wallet configured")
     executor = TradingExecutor(wallet_manager)
 
     try:

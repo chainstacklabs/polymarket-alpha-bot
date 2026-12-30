@@ -283,7 +283,11 @@ def main():
 
     # --- Step 5: Merge round-trip ---
     log.info("\n--- Step 5: Merge back (round-trip) ---")
-    merge_amount = 10 * 10**6
+    # Step 3 converted part of question 0's NO: merge the pairs still held
+    merge_amount = min(
+        ctf.functions.balanceOf(alice, markets[0][k]).call()
+        for k in ("yes_token_id", "no_token_id")
+    )
     usdc_before_merge = usdc.functions.balanceOf(alice).call()
     cond0 = bytes.fromhex(markets[0]["condition_id"][2:] if markets[0]["condition_id"].startswith("0x") else markets[0]["condition_id"])
     try:
