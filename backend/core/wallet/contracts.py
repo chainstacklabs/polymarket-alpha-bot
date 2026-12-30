@@ -2,14 +2,13 @@
 
 # Polygon mainnet — Polymarket V2 contracts (pUSD collateral).
 # Confirmed against Polymarket docs 2026-04-26. CollateralOnramp wraps USDC.e
-# -> pUSD; CollateralOfframp unwraps. PUSD is a proxy; PUSD_IMPL is impl.
+# -> pUSD; CollateralOfframp unwraps.
 CONTRACTS = {
     "CTF": "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045",
     "CTF_EXCHANGE": "0xE111180000d2663C0091e4f400237545B87B996B",
     "NEG_RISK_CTF_EXCHANGE": "0xe2222d279d744050d28e00520010520000310F59",
     "NEG_RISK_ADAPTER": "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",
     "PUSD": "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB",
-    "PUSD_IMPL": "0x6bBCef9f7ef3B6C592c99e0f206a0DE94Ad0925f",
     "COLLATERAL_ONRAMP": "0x93070a847efEf7F70739046A929D47a521F5B8ee",
     "COLLATERAL_OFFRAMP": "0x2957922Eb93258b93368531d39fAcCA3B4dC5854",
     # Protocol V2 (Gamma version "v2"): outcome balances live on the
@@ -104,7 +103,7 @@ CTF_ABI = [
 ]
 
 
-# The SDK's approval set (0.20.x) omits the NegRiskAdapter, but the order book
+# The SDK's approval set (checked in 0.24.0) omits the NegRiskAdapter, but the order book
 # still requires the CTF approval for it before it accepts a SELL on a
 # neg-risk market ("allowance is not enough -> spender: 0xd91E80cF…").
 ERC1155_IS_APPROVED_ABI = [

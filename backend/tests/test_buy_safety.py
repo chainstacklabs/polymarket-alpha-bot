@@ -368,6 +368,16 @@ def test_estimate_does_not_require_fees_up_front(monkeypatch, tmp_path):
     assert body["sufficient_balance"] is True
 
 
+def test_estimate_without_a_wallet_is_400(monkeypatch, tmp_path):
+    ex, _ = _executor(MARKETS)
+    ex.wallet.address = None
+    ex.wallet.get_balances.side_effect = ValueError("No wallet configured")
+    http, _ = _app(monkeypatch, tmp_path, ex)
+    r = http.post("/trading/buy-pair/estimate", json=BODY)
+    assert r.status_code == 400
+    assert r.json()["detail"] == "No wallet configured"
+
+
 def test_estimate_quotes_no_sale_fees_for_a_split_only_buy(monkeypatch, tmp_path):
     # skip_clob_sell places no sell, so no taker fee can be charged.
     fees = {"fees_enabled": True, "fee_schedule": {"rate": 0.05, "exponent": 1}}
